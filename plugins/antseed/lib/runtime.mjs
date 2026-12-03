@@ -10,7 +10,7 @@ import { promisify } from 'node:util';
 const execFileAsync = promisify(execFile);
 export const ANTSEED_CLI_VERSION = '0.1.272';
 export const ANTSEED_ROUTER_VERSION = '0.1.54';
-export const ANTSEED_VERIFIER_VERSION = '0.1.10';
+export const ANTSEED_VERIFIER_VERSION = '0.1.13';
 const MANAGER_SHA = 'b04a0da3437698f922d349b231fb796ab81e71668cc00d7d3f750601984a4ef0';
 const MANAGER_ORIGINAL = "export const PLUGINS_DIR = join(homedir(), '.antseed', 'plugins');";
 const MANAGER_REPLACEMENT = "export const PLUGINS_DIR = process.env['MAGPIE_ANTSEED_PLUGIN_DIR'] || join(homedir(), '.antseed', 'plugins');";
@@ -248,7 +248,7 @@ async function nodeRuntimeInfo(options = {}) {
   }
 }
 
-const runtimeReady = (node) => ({ version: 1, cli: ANTSEED_CLI_VERSION, router: ANTSEED_ROUTER_VERSION,
+const runtimeReady = (node) => ({ version: 2, cli: ANTSEED_CLI_VERSION, router: ANTSEED_ROUTER_VERSION,
   verifier: ANTSEED_VERIFIER_VERSION, manager: MANAGER_SHA, nodePath: node.path, nodeVersion: node.version,
   nodeABI: node.abi, platform: node.platform, arch: node.arch });
 
@@ -286,6 +286,25 @@ async function validateNative(runtime, options) {
   const script = "const r=require('node:module').createRequire(require('node:path').join(process.cwd(),'package.json'));const D=r('better-sqlite3');const d=new D(':memory:');d.close();r('node-datachannel');";
   try { await execFileAsync(runtime.nodePath, ['-e', script], { cwd: runtime.runtimeDir, timeout: 20_000, windowsHide: true, signal: options.signal }); }
   catch { throw new Error('Antseed native modules could not load under this Node runtime. Remove the private runtime directory and retry setup; Linux may need build-essential, Python and CMake when a prebuilt module is unavailable.'); }
+}
+
+// Use the same trusted-plugin loader and no-install environment as Buyer startup.
+// A valid package.json alone does not prove that the CLI will accept/import it.
+async function validateManagedVerifier(paths, runtime, options) {
+  const script = `
+    import { loadVerifierPlugin } from './node_modules/@antseed/cli/dist/plugins/loader.js';
+    const verifier = await loadVerifierPlugin('antseed-verifier');
+    if (typeof verifier?.verify !== 'function') throw new Error('Invalid verifier export');
+  `;
+  try {
+    await execFileAsync(runtime.nodePath, ['--input-type=module', '-e', script], {
+      cwd: runtime.runtimeDir, env: cleanEnv(paths, runtime),
+      timeout: 20_000, windowsHide: true, signal: options.signal,
+    });
+  } catch {
+    options.signal?.throwIfAborted();
+    throw new Error(`Managed Antseed verifier ${ANTSEED_VERIFIER_VERSION} could not be loaded by CLI ${ANTSEED_CLI_VERSION}. Reinstall the locked private runtime; wallet data was not opened.`);
+  }
 }
 
 export async function prepareManagedRuntime(options = {}) {
@@ -331,6 +350,7 @@ export async function prepareManagedRuntime(options = {}) {
     }
     await patchIsolatedPluginDirectory(paths.runtimeDir);
     await validateNative(runtime, options);
+    await validateManagedVerifier(paths, runtime, options);
     await atomicJSON(join(paths.runtimeDir, READY_FILE), runtimeReady(node));
     return runtime;
   }, options);

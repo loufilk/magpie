@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -61,6 +61,29 @@ try {
   await writeFile(manager, isolated);
   assert.equal(await isManagedRuntimeInstalled(options), true);
 
+  const verifierProbe = `
+    import { loadVerifierPlugin } from './node_modules/@antseed/cli/dist/plugins/loader.js';
+    for (const options of [undefined, { install: false }]) {
+      const verifier = await loadVerifierPlugin('antseed-verifier', options);
+      if (typeof verifier?.verify !== 'function') throw new Error('Verifier was not loaded');
+    }
+  `;
+  exec(['--input-type=module', '-e', verifierProbe], { env: {
+    ...process.env, MAGPIE_ANTSEED_PLUGIN_DIR: runtime.runtimeDir,
+    ANTSEED_SKIP_PLUGIN_UPDATE_CHECK: '1',
+  } });
+  const verifierEntry = join(modules, '@antseed', 'antseed-verifier', 'dist', 'index.js');
+  const movedVerifierEntry = `${verifierEntry}.fixture-missing`;
+  await rename(verifierEntry, movedVerifierEntry);
+  try {
+    await assert.rejects(prepareManagedRuntime(options), /Managed Antseed verifier .* could not be loaded/);
+    assert.equal(await isManagedRuntimeInstalled(options), false, 'failed preload does not leave a ready marker');
+  } finally {
+    await rename(movedVerifierEntry, verifierEntry);
+  }
+  await prepareManagedRuntime(options);
+  assert.equal(await isManagedRuntimeInstalled(options), true);
+
   // Exercise the exact management commands used by managed startup. They
   // must not send inference, even when the loopback Buyer is unavailable.
   const buyer = createServer((request, response) => {
@@ -107,7 +130,7 @@ try {
   }
   console.log(JSON.stringify({
     ...packages, node: process.version, abi: process.versions.modules,
-    platform: process.platform, arch: process.arch, nativeReady: true, allThreeCapsZero: true,
+    platform: process.platform, arch: process.arch, nativeReady: true, verifierPreloaded: true, failedPreloadNotReady: true, allThreeCapsZero: true,
     externalInferenceRequests: 0, realPaymentOperations: 0,
   }));
 } finally {
