@@ -301,3 +301,113 @@ test('free-tier rejection cools only that seller; the next new call may select a
   assert.equal(JSON.parse(upstream.posts()[1].init.body).model, `${B}@native-model`);
 });
 function own(o, k) { return Object.hasOwn(o, k); }
+
+test('managed startup failure is a pre-dispatch 503 and the cached loader recovers without signing in again', async () => {
+  const upstream = mock();
+  let ready = false, starts = 0;
+  const managed = { ...auth, metadata: { mode: 'managed', profile: 'existing', dataRoot: '/fixture/data' } };
+  const runtime = { ensureManagedGateway: async () => {
+    starts++;
+    if (!ready) throw Object.assign(new Error('private diagnostic must not leak'), {
+      code: 'antseed_runtime_ports_busy', status: 503, retryable: true,
+      publicMessage: '本地 Antseed 端口仍被占用；未停止其他进程。',
+    });
+    return { mode: 'managed', profile: 'existing', baseURL, apiKey: 'managed-key' };
+  } };
+  const hooks = await createProviderPlugin({}, {}, { ...upstream, runtime });
+  const loader = await hooks.auth.loader(async () => managed);
+  const request = { body: JSON.stringify({ model: `${A}@native-model`, messages: [] }) };
+  const response = await loader.fetch(`${loader.baseURL}/chat/completions`, request);
+  assert.equal(response.status, 503);
+  assert.equal(response.headers.get('x-antseed-dispatch-state'), 'not-submitted');
+  const error = (await response.json()).error;
+  assert.equal(error.code, 'antseed_runtime_ports_busy');
+  assert.match(error.message, /尚未提交模型/);
+  assert.doesNotMatch(error.message, /private diagnostic/);
+  assert.equal(upstream.seen.length, 0, 'no catalog or inference during startup failure');
+  assert.equal(starts, 1, 'first fetch must not repeat the startup budget already spent by its loader');
+  ready = true;
+  assert.equal((await loader.fetch(`${loader.baseURL}/chat/completions`, request)).status, 200);
+  assert.equal(upstream.posts().length, 1);
+  assert.equal(upstream.posts()[0].url, `${baseURL}/chat/completions`);
+  assert.equal(JSON.parse(upstream.posts()[0].init.body).model, `${A}@native-model`);
+  assert.equal(starts, 2, 'a later fetch checks readiness once, without a retry loop');
+});
+
+test('cached managed loader follows the same profile after its owned port changes without replay', async () => {
+  const upstream = mock();
+  let runtimeBase = baseURL;
+  const managed = { ...auth, metadata: { mode: 'managed', profile: 'existing', dataRoot: '/fixture/data' } };
+  const runtime = { ensureManagedGateway: async () => ({ mode: 'managed', profile: 'existing', baseURL: runtimeBase, apiKey: 'managed-key' }) };
+  const hooks = await createProviderPlugin({}, {}, { ...upstream, runtime });
+  const loader = await hooks.auth.loader(async () => managed);
+  runtimeBase = 'http://127.0.0.1:19283/v1';
+  const request = { body: JSON.stringify({ model: `${A}@native-model`, messages: [] }) };
+  assert.equal((await loader.fetch(`${loader.baseURL}/chat/completions`, request)).status, 200);
+  assert.equal(upstream.posts().length, 1);
+  assert.equal(upstream.posts()[0].url, `${runtimeBase}/chat/completions`);
+  assert.equal(upstream.posts()[0].init.headers.get('authorization'), 'Bearer managed-key');
+  // A new runtime address is never trusted when supplied by the caller.
+  assert.equal((await loader.fetch(`${runtimeBase}/chat/completions`, request)).status, 400);
+  assert.equal(upstream.posts().length, 1);
+});
+
+test('managed recovery cannot switch account, wallet profile or data root behind a cached loader', async () => {
+  for (const change of [
+    account => ({ ...account, key: 'different-account' }),
+    account => ({ ...account, metadata: { ...account.metadata, profile: 'other-wallet' } }),
+    account => ({ ...account, metadata: { ...account.metadata, dataRoot: '/other-wallet' } }),
+    account => ({ ...account, metadata: { mode: 'gateway', baseURL } }),
+  ]) {
+    const upstream = mock();
+    let account = { ...auth, metadata: { mode: 'managed', profile: 'existing', dataRoot: '/fixture/data' } };
+    let starts = 0;
+    const runtime = { ensureManagedGateway: async () => { starts++; return { mode: 'managed', profile: 'existing', baseURL, apiKey: 'managed-key' }; } };
+    const hooks = await createProviderPlugin({}, {}, { ...upstream, runtime });
+    const loader = await hooks.auth.loader(async () => account);
+    account = change(account);
+    const response = await loader.fetch(`${loader.baseURL}/chat/completions`, { body: JSON.stringify({ model: 'model', messages: [] }) });
+    assert.equal(response.status, 503);
+    assert.equal((await response.json()).error.code, 'antseed_account_changed');
+    assert.equal(starts, 1, 'wrong wallet must not even be started');
+    assert.equal(upstream.seen.length, 0);
+  }
+});
+
+test('pinned free route does not fall back to a paid seller on failure or disappearance', async () => {
+  const upstream = mock({ post: async () => new Response('free allowance exhausted', { status: 402 }) });
+  upstream.setModels(data(0)); // A is free; B has a positive input/output price.
+  const hooks = await createProviderPlugin({}, { freeOnly: true, dispatchCatalogTtlMs: 0 }, upstream);
+  const loader = await hooks.auth.loader(async () => auth);
+  const request = { body: JSON.stringify({ model: `${A}@native-model`, messages: [] }) };
+  assert.equal((await loader.fetch(`${baseURL}/chat/completions`, request)).status, 402);
+  assert.equal(upstream.posts().length, 1, 'no automatic POST replay');
+  assert.equal((await loader.fetch(`${baseURL}/chat/completions`, request)).status, 503);
+  upstream.setModels(data(1));
+  assert.equal((await loader.fetch(`${baseURL}/chat/completions`, request)).status, 403);
+  assert.equal(upstream.posts().length, 1, 'no paid seller or newly paid pinned route is dispatched');
+});
+
+test('managed startup cancellation stays cancellation and starts no model request', async () => {
+  const upstream = mock();
+  const controller = new AbortController();
+  const managed = { ...auth, metadata: { mode: 'managed', profile: 'existing' } };
+  const runtime = { ensureManagedGateway: async ({ signal }) => {
+    if (!signal) return { mode: 'managed', profile: 'existing', baseURL, apiKey: 'managed-key' };
+    controller.abort(new DOMException('Test cancelled', 'AbortError'));
+    signal.throwIfAborted();
+  } };
+  const hooks = await createProviderPlugin({}, {}, { ...upstream, runtime });
+  const loader = await hooks.auth.loader(async () => managed);
+  await assert.rejects(loader.fetch(`${baseURL}/chat/completions`, {
+    signal: controller.signal, body: JSON.stringify({ model: 'model', messages: [] }),
+  }), { name: 'AbortError' });
+  assert.equal(upstream.seen.length, 0);
+});
+
+test('unclassified loader failures are not converted into a retryable runtime endpoint', async () => {
+  const managed = { ...auth, metadata: { mode: 'managed', profile: 'existing' } };
+  const runtime = { ensureManagedGateway: async () => { throw new Error('invalid runtime state'); } };
+  const hooks = await createProviderPlugin({}, {}, { runtime });
+  await assert.rejects(hooks.auth.loader(async () => managed), /invalid runtime state/);
+});

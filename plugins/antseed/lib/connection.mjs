@@ -8,6 +8,16 @@ const FORWARDED_HEADERS = new Set(['accept', 'content-type', 'anthropic-version'
 const own = (o, k) => Object.prototype.hasOwnProperty.call(o ?? {}, k);
 const record = (v) => v && typeof v === 'object' && !Array.isArray(v);
 const defaultRuntime = () => import('./runtime.mjs');
+const RUNTIME_UNAVAILABLE = new Set([
+  'antseed_runtime_ports_busy', 'antseed_runtime_stopping',
+  'antseed_runtime_owner_alive', 'antseed_runtime_recovery_required',
+]);
+const runtimeUnavailable = error => RUNTIME_UNAVAILABLE.has(error?.code);
+function managedIdentity(auth, options) {
+  if (auth?.type !== 'api' || typeof auth.key !== 'string' || auth.metadata?.mode !== 'managed') return null;
+  const settings = runtimeOptions(options, auth.metadata);
+  return fingerprint(JSON.stringify([auth.key, settings.profile, settings.dataRoot ?? null]));
+}
 
 export function validateBaseURL(value, { allowInsecureHttp = false } = {}) {
   if (typeof value !== 'string' || !value.trim() || value.length > 2048) throw new TypeError('请填写 Antseed Gateway 的 HTTP(S) 地址。');
@@ -41,6 +51,7 @@ function fingerprint(value) { return createHash('sha256').update(value).digest('
 function abortIfNeeded(signal) { if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError'); }
 function errorWith(message, status, code) { return Object.assign(new Error(message), { status, code }); }
 function safeError(error) {
+  if (runtimeUnavailable(error)) return `本地 Antseed 尚未就绪，本次请求尚未提交模型。${error.publicMessage || '请在采购设置页检查进程和端口状态；不要删除钱包或停止不明进程。'}`;
   if (error?.name === 'AbortError' || error?.name === 'TimeoutError') return '操作已取消或超时；请查询原有配置后重试。';
   return error?.publicMessage || (error instanceof TypeError && !/fetch/i.test(error.message) ? error.message : error?.code?.startsWith('antseed_') ? error.message : 'Antseed 连接未完成，请检查 Gateway 状态和插件日志中的运行状态。');
 }
@@ -74,7 +85,12 @@ export async function resolveConnection(auth, options = {}, dependencies = {}, s
   if (metadata.mode === 'managed') {
     const runtime = dependencies.runtime ?? await defaultRuntime();
     const result = await runtime.ensureManagedGateway(runtimeOptions(opts, metadata, signal));
-    return { ...result, baseURL: validateBaseURL(result.baseURL, opts), apiKey: validKey(result.apiKey) };
+    const baseURL = validateBaseURL(result.baseURL, opts);
+    const endpoint = new URL(baseURL);
+    if (endpoint.protocol !== 'http:' || endpoint.hostname !== '127.0.0.1' || endpoint.pathname !== '/v1') {
+      throw errorWith('托管 Antseed 返回了非本机运行时地址，已停止请求。', 503, 'antseed_invalid_runtime_endpoint');
+    }
+    return { ...result, baseURL, apiKey: validKey(result.apiKey) };
   }
   if (!['gateway', 'buyer'].includes(metadata.mode)) throw errorWith('这个 Antseed 账号缺少连接类型，请重新登录。', 401, 'antseed_invalid_account');
   return {
@@ -193,7 +209,10 @@ function responseError(error, path = '') {
   const payload = path === '/messages'
     ? { type: 'error', error: { type: status >= 500 ? 'api_error' : status === 403 ? 'permission_error' : 'invalid_request_error', message } }
     : { error: { type: status >= 500 ? 'api_error' : 'invalid_request_error', code, message } };
-  return Response.json(payload, { status, headers: { 'x-magpie-sign-in': status === 401 ? 'expired' : 'kept' } });
+  return Response.json(payload, { status, headers: {
+    'x-magpie-sign-in': status === 401 ? 'expired' : 'kept',
+    ...(runtimeUnavailable(error) ? { 'x-antseed-dispatch-state': 'not-submitted' } : {}),
+  } });
 }
 
 function managedAuth(connection, settings) {
@@ -293,7 +312,17 @@ export async function createProviderPlugin(input = {}, rawOptions = {}, dependen
       async loader(getAuth) {
         const auth = await getAuth();
         if (!auth) return {};
-        const connection = await resolveConnection(auth, options, dependencies);
+        const identity = managedIdentity(auth, options);
+        let connection, pendingRuntimeError;
+        try { connection = await resolveConnection(auth, options, dependencies); }
+        catch (error) {
+          if (!identity || !runtimeUnavailable(error)) throw error;
+          // Magpie caches this loader per account. Keep a logical request target
+          // during a known local lifecycle failure; fetch never contacts it.
+          // Readiness and the owned endpoint are resolved again before dispatch.
+          connection = { mode: 'managed', baseURL: DEFAULT_BASE, apiKey: validKey(auth.key) };
+          pendingRuntimeError = error;
+        }
         return {
           baseURL: connection.baseURL, apiKey: connection.apiKey,
           async fetch(request, init = {}) {
@@ -317,8 +346,22 @@ export async function createProviderPlugin(input = {}, rawOptions = {}, dependen
               // Reconnect the same managed profile after host/child restarts. No
               // new identity is created by a model request.
               const currentAuth = await getAuth();
+              if (identity && managedIdentity(currentAuth, options) !== identity) {
+                throw errorWith('Antseed 账号或钱包配置已变化，请重新加载此 Provider；本次请求未派发。', 503, 'antseed_account_changed');
+              }
+              if (pendingRuntimeError) {
+                // The loader already spent the startup budget for this first
+                // attempt. Report it once; a later request can check recovery.
+                const error = pendingRuntimeError;
+                pendingRuntimeError = null;
+                throw error;
+              }
               const current = await resolveConnection(currentAuth, options, dependencies, signal);
-              if (current.baseURL !== connection.baseURL) throw errorWith('Antseed Gateway 地址已变化，请重新加载此 Provider。', 503, 'antseed_gateway_moved');
+              if (!identity && current.baseURL !== connection.baseURL) throw errorWith('Antseed Gateway 地址已变化，请重新加载此 Provider。', 503, 'antseed_gateway_moved');
+              // The input URL has already passed exact origin/path validation.
+              // Only a managed, unchanged wallet can move to its new owned port;
+              // caller-supplied origins are never used as a recovery destination.
+              const dispatchURL = identity ? `${current.baseURL}${target.url.slice(connection.baseURL.length)}` : target.url;
               const catalog = await readCatalog(current, signal);
               const state = stateFor(current);
               const selected = selectRoute(catalog, body.model, options, state.cooldowns, clock());
@@ -329,7 +372,7 @@ export async function createProviderPlugin(input = {}, rawOptions = {}, dependen
               abortIfNeeded(signal);
               let response;
               try {
-                response = await fetchImpl(target.url, {
+                response = await fetchImpl(dispatchURL, {
                   method: 'POST', headers: inferenceHeaders(init.headers ?? (request instanceof Request ? request.headers : undefined), current.apiKey, selected),
                   body: JSON.stringify(body), signal, redirect: 'error',
                 });

@@ -16,6 +16,18 @@ const MANAGER_ORIGINAL = "export const PLUGINS_DIR = join(homedir(), '.antseed',
 const MANAGER_REPLACEMENT = "export const PLUGINS_DIR = process.env['MAGPIE_ANTSEED_PLUGIN_DIR'] || join(homedir(), '.antseed', 'plugins');";
 const READY_FILE = 'native-ready.json';
 const DEFAULT_POLICY = Object.freeze({ freeOnly: false, preferFreePeers: true, minTrustScore: 60 });
+
+// Only these deliberately public lifecycle details may cross the plugin response boundary.
+export class RuntimeLifecycleError extends Error {
+  constructor(code, publicMessage, { retryable = true } = {}) {
+    super(publicMessage);
+    this.name = 'RuntimeLifecycleError';
+    this.code = code;
+    this.status = 503;
+    this.publicMessage = publicMessage;
+    this.retryable = retryable;
+  }
+}
 const delay = (ms, signal) => new Promise((res, rej) => {
   if (signal?.aborted) return rej(signal.reason ?? new Error('Operation cancelled'));
   const abort = () => { clearTimeout(timer); rej(signal.reason ?? new Error('Operation cancelled')); };
@@ -400,7 +412,8 @@ function waitForSetup(entry, signal) {
 }
 
 /** Dependency seam for lifecycle tests; normal callers use the singleton exports below. */
-export function createRuntimeManager({ prepareRuntime = prepareManagedRuntime } = {}) {
+export function createRuntimeManager({ prepareRuntime = prepareManagedRuntime, recoveryTimeoutMs = 10_000 } = {}) {
+  if (!Number.isFinite(recoveryTimeoutMs) || recoveryTimeoutMs < 0 || recoveryTimeoutMs > 180_000) throw new Error('Invalid runtime recovery timeout.');
   const pending = new Map();
   const owned = new Map();
 
@@ -446,20 +459,46 @@ export function createRuntimeManager({ prepareRuntime = prepareManagedRuntime } 
       state = null;
     }
     else if (current) {
-      throw new Error('The previous Antseed process is still starting or stopping. Retry after it finishes; its wallet was not opened again.');
+      throw new RuntimeLifecycleError('antseed_runtime_stopping', 'The previous Antseed process is still starting or stopping. Retry after it finishes; no model request was sent and its wallet was not opened again.');
     }
     if (validDescriptor(state) && !current) {
-      // Its parent may just have died. Reusing the wallet before that buyer stops can double-open channels.
-      if (alive(state.ownerPid) || alive(state.childPid)) {
-        throw new Error('The previous Antseed owner or gateway is still alive. Wait for its parent/stdin shutdown to finish; no process was killed.');
+      // A buyer is a separate process in the pinned CLI. Dead recorded PIDs do not
+      // prove it released the wallet; never choose new ports to bypass this fence.
+      const deadline = Date.now() + recoveryTimeoutMs;
+      let waiting = false;
+      for (;;) {
+        options.signal?.throwIfAborted();
+        const saved = await privateJSON(paths.statePath);
+        if (saved && (!validDescriptor(saved) || saved.generation !== state.generation
+          || saved.gatewayPort !== state.gatewayPort || saved.buyerPort !== state.buyerPort)) {
+          throw new RuntimeLifecycleError('antseed_runtime_stopping', 'Antseed runtime ownership changed during recovery. Retry after it finishes; no model request was sent.');
+        }
+        if (saved) state = saved;
+        const recoveredController = await controllerCall(state, 'GET', '/status', options.signal);
+        options.signal?.throwIfAborted();
+        if (recoveredController) {
+          throw new RuntimeLifecycleError('antseed_runtime_stopping', 'The previous Antseed controller is responding again. Retry to reconnect safely; no model request was sent and its wallet was not opened again.');
+        }
+        if (alive(state.ownerPid) || alive(state.childPid)) {
+          throw new RuntimeLifecycleError('antseed_runtime_owner_alive', 'The previous Antseed owner or gateway is still alive. Wait for its parent/stdin shutdown to finish; no model request was sent and no process was killed.');
+        }
+        if (state.phase === 'starting' && !Number.isSafeInteger(state.childPid)) {
+          // A crash between spawn and saving its PID leaves ownership unknown,
+          // even when no ports are bound. Recovery must not silently replace it.
+          throw new RuntimeLifecycleError('antseed_runtime_recovery_required', 'Antseed setup was interrupted before its child PID was recorded. Confirm that the old gateway and buyer have exited before recovering this profile; keep the wallet and credentials.', { retryable: false });
+        }
+        const busy = [];
+        for (const [name, port] of [['gateway', state.gatewayPort], ['buyer', state.buyerPort]]) {
+          try { await freePort(port); } catch { busy.push(`${name} port ${port}`); }
+        }
+        if (!busy.length) break;
+        if (Date.now() >= deadline) {
+          throw new RuntimeLifecycleError('antseed_runtime_ports_busy', `Antseed recovery is blocked by occupied ${busy.join(' and ')} after waiting for shutdown. An old buyer or another application may own the port. No model request was sent, no process was killed, and the wallet state was retained.`);
+        }
+        if (!waiting) options.onProgress?.('Waiting for the previous Antseed gateway and buyer ports to close…');
+        waiting = true;
+        await delay(Math.min(150, Math.max(1, deadline - Date.now())), options.signal);
       }
-      if (state.phase === 'starting' && !Number.isSafeInteger(state.childPid)) {
-        // A crash can happen between spawn and saving its PID. Free ports do not prove
-        // that an unbound child is gone. Preserve the descriptor for explicit recovery.
-        throw new Error(`Antseed setup was interrupted before its child PID was recorded. Confirm that the old gateway and buyer have exited, then remove ${paths.statePath} and retry. The wallet and credentials must be retained.`);
-      }
-      try { await freePort(state.gatewayPort); await freePort(state.buyerPort); }
-      catch { throw new Error('The previous Antseed process is still stopping, or its recorded ports are occupied. Retry once both ports are released; no process was killed.'); }
     }
     const runtime = await prepareRuntime(options);
     let gatewayPort;

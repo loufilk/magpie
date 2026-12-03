@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { createServer } from 'node:http';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm, stat, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -7,10 +8,10 @@ import { fileURLToPath } from 'node:url';
 import { buyerConfig, createRuntimeManager, isManagedRuntimeInstalled, normalizeRuntimePolicy, runtimePaths } from '../lib/runtime.mjs';
 
 const fixture = fileURLToPath(new URL('./fixtures/runtime-cli.mjs', import.meta.url));
-const manager = () => createRuntimeManager({ prepareRuntime: async (options) => ({ nodePath: process.execPath, cliPath: fixture, runtimeDir: runtimePaths(options).runtimeDir }) });
-async function context(t) {
+const manager = (settings = {}) => createRuntimeManager({ prepareRuntime: async (options) => ({ nodePath: process.execPath, cliPath: fixture, runtimeDir: runtimePaths(options).runtimeDir }), ...settings });
+async function context(t, settings = {}) {
   const root = await mkdtemp(join(tmpdir(), 'magpie-antseed-runtime-'));
-  const runtime = manager();
+  const runtime = manager(settings);
   const options = { dataRoot: root, profile: 'testing', startupTimeoutMs: 10_000 };
   t.after(async () => { await runtime.stopManagedGateway('testing', options); await rm(root, { recursive: true, force: true }); });
   return { root, runtime, options, paths: runtimePaths(options) };
@@ -186,5 +187,145 @@ test('an unbound live gateway PID prevents wallet reopening even with free ports
   await writeFile(paths.statePath, JSON.stringify({ version: 1, phase: 'starting', ownerPid: 2147483647, childPid: process.pid,
     controlPort: 61004, gatewayPort: 61005, buyerPort: 61006, token: 'c'.repeat(64), generation: 'd'.repeat(32) }));
   await assert.rejects(runtime.ensureManagedGateway(options), /owner or gateway is still alive/);
+  await assert.rejects(stat(paths.credentialsPath), { code: 'ENOENT' });
+});
+
+
+async function occupiedPort(t, requested = 0, handler = (_req, res) => res.end('fixture-owned listener')) {
+  const server = createServer(handler);
+  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(requested, '127.0.0.1', resolve); });
+  const port = server.address().port;
+  const close = () => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve); });
+  t.after(close);
+  return { port, close };
+}
+
+async function staleDescriptor(paths, gatewayPort, buyerPort) {
+  await mkdir(paths.profileDir, { recursive: true });
+  const state = { version: 1, phase: 'ready', ownerPid: 2147483647, childPid: 2147483646,
+    controlPort: gatewayPort, gatewayPort, buyerPort, token: 'e'.repeat(64), generation: 'f'.repeat(32) };
+  await writeFile(paths.statePath, JSON.stringify(state));
+  return state;
+}
+
+test('stale occupied ports are retried until both release, preserving the existing wallet and key', async (t) => {
+  const { runtime, options, paths } = await context(t);
+  const original = await runtime.ensureManagedGateway(options);
+  await runtime.stopManagedGateway('testing', options);
+  const gateway = await occupiedPort(t, original.gatewayPort);
+  const buyer = await occupiedPort(t, original.buyerPort);
+  await staleDescriptor(paths, gateway.port, buyer.port);
+  let waiting = 0;
+  const restarted = await runtime.ensureManagedGateway({ ...options, onProgress: (message) => {
+    if (!message.startsWith('Waiting for the previous')) return;
+    waiting++;
+    void Promise.all([gateway.close(), buyer.close()]);
+  } });
+  assert.equal(waiting, 1);
+  assert.equal(restarted.apiKey, original.apiKey);
+  assert.equal(restarted.keyId, original.keyId);
+  const stored = JSON.parse(await readFile(join(paths.dataDir, 'fixture.json'), 'utf8'));
+  assert.equal(stored.starts, 2);
+  assert.equal(stored.creates, 1);
+});
+
+test('persistent unrelated port occupancy is a typed error, never killed or bypassed with another wallet', async (t) => {
+  const { runtime, options, paths } = await context(t, { recoveryTimeoutMs: 0 });
+  const gateway = await occupiedPort(t);
+  const buyer = await occupiedPort(t);
+  const oldState = await staleDescriptor(paths, gateway.port, buyer.port);
+  await assert.rejects(runtime.ensureManagedGateway(options), (error) => {
+    assert.equal(error.code, 'antseed_runtime_ports_busy');
+    assert.equal(error.status, 503);
+    assert.equal(error.retryable, true);
+    assert.match(error.publicMessage, new RegExp(`gateway port ${gateway.port}`));
+    assert.match(error.publicMessage, new RegExp(`buyer port ${buyer.port}`));
+    assert.equal(error.publicMessage.includes(oldState.token), false);
+    assert.equal(error.publicMessage.includes(paths.profileDir), false);
+    return true;
+  });
+  assert.deepEqual(JSON.parse(await readFile(paths.statePath, 'utf8')), oldState);
+  await assert.rejects(stat(paths.credentialsPath), { code: 'ENOENT' });
+  for (const port of [gateway.port, buyer.port]) {
+    assert.equal(await (await fetch(`http://127.0.0.1:${port}/still-alive`)).text(), 'fixture-owned listener');
+  }
+});
+
+test('cancelling the port-release wait stops recovery without reopening a wallet', async (t) => {
+  const { runtime, options, paths } = await context(t);
+  const gateway = await occupiedPort(t);
+  const buyer = await occupiedPort(t);
+  const oldState = await staleDescriptor(paths, gateway.port, buyer.port);
+  const controller = new AbortController();
+  const reason = new Error('cancel during port recovery');
+  await assert.rejects(runtime.ensureManagedGateway({ ...options, signal: controller.signal, onProgress: (message) => {
+    if (message.startsWith('Waiting for the previous')) controller.abort(reason);
+  } }), (error) => error === reason);
+  assert.deepEqual(JSON.parse(await readFile(paths.statePath, 'utf8')), oldState);
+  await assert.rejects(stat(paths.credentialsPath), { code: 'ENOENT' });
+});
+
+test('a generation change during port recovery is retained and cannot be overwritten', async (t) => {
+  const { runtime, options, paths } = await context(t);
+  const gateway = await occupiedPort(t);
+  const buyer = await occupiedPort(t);
+  const oldState = await staleDescriptor(paths, gateway.port, buyer.port);
+  const nextState = { ...oldState, generation: 'a'.repeat(32) };
+  let rewrite;
+  await assert.rejects(runtime.ensureManagedGateway({ ...options, onProgress: (message) => {
+    if (message.startsWith('Waiting for the previous')) rewrite = writeFile(paths.statePath, JSON.stringify(nextState));
+  } }), { code: 'antseed_runtime_stopping' });
+  await rewrite;
+  assert.deepEqual(JSON.parse(await readFile(paths.statePath, 'utf8')), nextState);
+  await assert.rejects(stat(paths.credentialsPath), { code: 'ENOENT' });
+});
+
+
+test('a recorded child becoming live during recovery blocks restart even before its ports bind', async (t) => {
+  const { runtime, options, paths } = await context(t);
+  const gateway = await occupiedPort(t);
+  const buyer = await occupiedPort(t);
+  const oldState = await staleDescriptor(paths, gateway.port, buyer.port);
+  const nextState = { ...oldState, childPid: process.pid };
+  let rewrite;
+  await assert.rejects(runtime.ensureManagedGateway({ ...options, onProgress: (message) => {
+    if (message.startsWith('Waiting for the previous')) rewrite = writeFile(paths.statePath, JSON.stringify(nextState));
+  } }), { code: 'antseed_runtime_owner_alive' });
+  await rewrite;
+  assert.deepEqual(JSON.parse(await readFile(paths.statePath, 'utf8')), nextState);
+  await assert.rejects(stat(paths.credentialsPath), { code: 'ENOENT' });
+});
+
+
+test('only the occupied buyer port is diagnosed while the gateway port is free', async (t) => {
+  const { runtime, options, paths } = await context(t, { recoveryTimeoutMs: 0 });
+  const gateway = await occupiedPort(t);
+  const buyer = await occupiedPort(t);
+  await gateway.close();
+  await staleDescriptor(paths, gateway.port, buyer.port);
+  await assert.rejects(runtime.ensureManagedGateway(options), (error) => {
+    assert.equal(error.code, 'antseed_runtime_ports_busy');
+    assert.match(error.publicMessage, new RegExp(`buyer port ${buyer.port}`));
+    assert.equal(error.publicMessage.includes(`gateway port ${gateway.port}`), false);
+    return true;
+  });
+  await assert.rejects(stat(paths.credentialsPath), { code: 'ENOENT' });
+});
+
+test('an authenticated controller reappearing during recovery prevents a second startup', async (t) => {
+  const { runtime, options, paths } = await context(t);
+  let responding = false;
+  const gateway = await occupiedPort(t, 0, (req, res) => {
+    if (responding && req.url === '/status' && req.headers.authorization === `Bearer ${'e'.repeat(64)}`) {
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ generation: 'f'.repeat(32), running: false, starting: true }));
+    } else res.writeHead(401).end();
+  });
+  const buyer = await occupiedPort(t);
+  const oldState = await staleDescriptor(paths, gateway.port, buyer.port);
+  await assert.rejects(runtime.ensureManagedGateway({ ...options, onProgress: (message) => {
+    if (message.startsWith('Waiting for the previous')) responding = true;
+  } }), { code: 'antseed_runtime_stopping' });
+  assert.deepEqual(JSON.parse(await readFile(paths.statePath, 'utf8')), oldState);
   await assert.rejects(stat(paths.credentialsPath), { code: 'ENOENT' });
 });

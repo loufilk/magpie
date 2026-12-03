@@ -63,3 +63,11 @@ test('runtime policy maps only official keys, retaining strict zero price caps',
   const mapped = runtimeOptions(normalizeOptions({ maxInputUsdPerMillion: 0, freeOnly: true, preferFree: false, blockedPeers: ['b'.repeat(40)] }));
   assert.deepEqual(mapped.policy, { freeOnly: true, preferFreePeers: false, blockedPeerIds: ['b'.repeat(40)], maxInputUsdPerMillion: 0 });
 });
+
+test('managed recovery only trusts the verified local runtime endpoint', async () => {
+  const account = { type: 'api', key: 'saved', metadata: { mode: 'managed', profile: 'existing' } };
+  for (const baseURL of ['https://other.test/v1', 'http://127.0.0.1:8379/console/v1']) {
+    const runtime = { ensureManagedGateway: async () => ({ baseURL, apiKey: 'existing' }) };
+    await assert.rejects(resolveConnection(account, {}, { runtime }), { code: 'antseed_invalid_runtime_endpoint' });
+  }
+});
