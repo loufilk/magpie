@@ -6,7 +6,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { buyerConfig, createRuntimeManager, isManagedRuntimeInstalled, normalizeRuntimePolicy, runtimePaths } from '../lib/runtime.mjs';
+import {
+  ANTSEED_CLI_VERSION, ANTSEED_ROUTER_VERSION, ANTSEED_VERIFIER_VERSION,
+  buyerConfig, createRuntimeManager, isManagedRuntimeInstalled, normalizeRuntimePolicy, runtimePaths,
+} from '../lib/runtime.mjs';
 
 const fixture = fileURLToPath(new URL('./fixtures/runtime-cli.mjs', import.meta.url));
 const fixtureBuyer = `
@@ -84,7 +87,7 @@ test('reading status and requesting console before initialization create no wall
 
 test('package manifests without successful native validation are not installed', async (t) => {
   const { options, paths } = await context(t);
-  for (const [name, version] of [['cli', '0.1.259'], ['router-local', '0.1.54'], ['antseed-verifier', '0.1.10']]) {
+  for (const [name, version] of [['cli', ANTSEED_CLI_VERSION], ['router-local', ANTSEED_ROUTER_VERSION], ['antseed-verifier', ANTSEED_VERIFIER_VERSION]]) {
     const directory = join(paths.runtimeDir, 'node_modules', '@antseed', name);
     await mkdir(directory, { recursive: true });
     await writeFile(join(directory, 'package.json'), JSON.stringify({ version }));
@@ -402,6 +405,22 @@ test('a stale receipt from another PID or generation cannot unlock an old profil
   assert.deepEqual(JSON.parse(await readFile(paths.statePath, 'utf8')), prior);
 });
 
+async function waitForRecoveryRequired(runtime, options) {
+  // A refused startup returns before its synthetic child and controller have
+  // fully exited. Allow CI scheduling delay, but require the actual terminal
+  // phase rather than treating the intermediate stopping state as success.
+  const start = performance.now();
+  const deadline = start + 8_000;
+  let status;
+  do {
+    status = await runtime.runtimeStatus(options);
+    if (status.phase === 'recovery-required') return;
+    if (status.running) break;
+    await sleep(25);
+  } while (performance.now() < deadline);
+  assert.fail(`Expected recovery-required after Gateway exit; last phase=${status.phase}, running=${status.running}, waitMs=${Math.round(performance.now() - start)}`);
+}
+
 test('a zero-exit gateway with failed Buyer shutdown cannot restart an unbound Buyer wallet', async (t) => {
   const { runtime, options, paths } = await context(t);
   const wallet = join(paths.dataDir, 'fixture.json');
@@ -418,8 +437,7 @@ test('a zero-exit gateway with failed Buyer shutdown cannot restart an unbound B
   assert.doesNotThrow(() => process.kill(buyer, 0));
   const observer = manager();
   assert.deepEqual(await observer.stopManagedGateway('testing', { ...options, wait: false }), { profile: 'testing', stopped: false, stopping: true });
-  for (let i = 0; i < 50 && (await runtime.runtimeStatus(options)).phase !== 'recovery-required'; i++) await sleep(20);
-  assert.equal((await runtime.runtimeStatus(options)).phase, 'recovery-required');
+  await waitForRecoveryRequired(runtime, options);
   assert.equal(JSON.parse(await readFile(receiptPath(paths, old), 'utf8')).phase, 'owned');
   assert.doesNotThrow(() => process.kill(buyer, 0));
   assert.deepEqual(JSON.parse(await readFile(paths.statePath, 'utf8')), old);
@@ -433,13 +451,14 @@ test('a zero-exit gateway with failed Buyer shutdown cannot restart an unbound B
 test('an attach-only Gateway never becomes a managed ready route', async (t) => {
   const { runtime, options, paths } = await context(t);
   await mkdir(paths.dataDir, { recursive: true });
-  await writeFile(join(paths.dataDir, 'fixture.json'), JSON.stringify({ creates: 0, starts: 0, keys: [], attachForeignBuyer: true }));
+  const fixtureState = join(paths.dataDir, 'fixture.json');
+  await writeFile(fixtureState, JSON.stringify({ creates: 0, starts: 0, keys: [], attachForeignBuyer: true }));
   await assert.rejects(runtime.ensureManagedGateway({ ...options, startupTimeoutMs: 600 }), { code: 'antseed_runtime_stopping' });
   assert.equal((await runtime.runtimeStatus(options)).running, false);
-  for (let i = 0; i < 50 && (await runtime.runtimeStatus(options)).phase !== 'recovery-required'; i++) await sleep(20);
+  await waitForRecoveryRequired(runtime, options);
+  assert.equal(JSON.parse(await readFile(fixtureState, 'utf8')).starts, 1);
   const state = JSON.parse(await readFile(paths.statePath, 'utf8'));
   await assert.rejects(stat(receiptPath(paths, state)), { code: 'ENOENT' });
-  assert.equal((await runtime.runtimeStatus(options)).phase, 'recovery-required');
 });
 
 test('a confirmed nonzero Buyer exit does not authorize an automatic wallet restart', async (t) => {

@@ -29,6 +29,9 @@ const protocolFor = {
 };
 const pathFor = { chat: '/v1/chat/completions', responses: '/v1/responses', messages: '/v1/messages' };
 const sdkFor = { chat: '@ai-sdk/openai-compatible', responses: '@ai-sdk/openai', messages: '@ai-sdk/anthropic' };
+const toolArgs = ['{"city":', '"Berlin"}'];
+const toolParameters = { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] };
+const inferenceCalls = f => f.state.calls.filter(call => call.method === 'POST' && Object.values(pathFor).includes(call.path));
 
 function model(kind, id = `fixture-${kind}`) {
   const capabilities = { contextWindow: 32768, maxOutputTokens: 8192, toolUse: true, reasoning: false, inputs: ['text'] };
@@ -44,18 +47,26 @@ function model(kind, id = `fixture-${kind}`) {
 }
 
 function requestBody(kind, mode = 'normal') {
-  const common = { model: `fixture-${kind}`, service:'fixture-denied-service', stream: true, max_tokens: 32, fixture_mode: mode };
-  if (kind === 'responses') return { ...common, input: [{ role: 'user', content: 'Reply integration-ok' }] };
-  return { ...common, messages: [{ role: 'user', content: 'Reply integration-ok' }] };
+  const common = { model: `fixture-${kind}`, service: 'fixture-denied-service', stream: true, fixture_mode: mode };
+  const description = 'Look up a city';
+  const tool = { name: 'lookup', description, parameters: toolParameters };
+  if (kind === 'responses') return { ...common, max_output_tokens: 32, input: 'Reply integration-ok',
+    ...(mode === 'tool' ? { tools: [{ type: 'function', ...tool }] } : {}) };
+  return { ...common, max_tokens: 32, messages: [{ role: 'user', content: 'Reply integration-ok' }],
+    ...(kind === 'chat' ? { stream_options: { include_usage: true } } : {}),
+    ...(mode !== 'tool' ? {} : { tools: [kind === 'messages' ? { name: 'lookup', description, input_schema: toolParameters } : { type: 'function', function: tool }] }) };
 }
 
 function eventsFor(kind, tool = false) {
   const event = (name, data) => `${name ? `event: ${name}\n` : ''}data: ${JSON.stringify(data)}\n\n`;
   if (kind === 'chat') {
-    const delta = tool ? { tool_calls: [{ index: 0, id: 'call_fixture', type: 'function', function: { name: 'lookup', arguments: '{"city":"Berlin"}' } }] } : { content: 'integration-ok' };
+    const delta = tool ? { tool_calls: [{ index: 0, id: 'call_fixture', type: 'function', function: { name: 'lookup', arguments: toolArgs[0] } }] } : { content: 'integration-ok' };
+    const chat = (choices, usage) => event('', { id: 'chat_fixture', object: 'chat.completion.chunk', created: 1, model: 'fixture-chat', choices, usage });
     return [
-      event('', { id: 'chat_fixture', object: 'chat.completion.chunk', created: 1, model: 'fixture-chat', choices: [{ index: 0, delta: { role: 'assistant', ...delta }, finish_reason: null }] }),
-      event('', { id: 'chat_fixture', object: 'chat.completion.chunk', created: 1, model: 'fixture-chat', choices: [{ index: 0, delta: {}, finish_reason: tool ? 'tool_calls' : 'stop' }], usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 } }),
+      chat([{ index: 0, delta: { role: 'assistant', ...delta }, finish_reason: null }]),
+      ...(tool ? [chat([{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: toolArgs[1] } }] }, finish_reason: null }])] : []),
+      chat([{ index: 0, delta: {}, finish_reason: tool ? 'tool_calls' : 'stop' }]),
+      chat([], { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 }),
       'data: [DONE]\n\n',
     ];
   }
@@ -63,8 +74,11 @@ function eventsFor(kind, tool = false) {
     const item = tool ? { id: 'fc_fixture', type: 'function_call', call_id: 'call_fixture', name: 'lookup', arguments: '{"city":"Berlin"}', status: 'completed' } : { id: 'msg_fixture', type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'integration-ok', annotations: [] }] };
     return [
       event('response.created', { type: 'response.created', response: { id: 'resp_fixture', object: 'response', status: 'in_progress', output: [] } }),
-      event('response.output_item.added', { type: 'response.output_item.added', output_index: 0, item: { ...item, status: 'in_progress' } }),
-      ...(tool ? [event('response.function_call_arguments.delta', { type: 'response.function_call_arguments.delta', item_id: item.id, output_index: 0, delta: '{"city":"Berlin"}' })] : [event('response.output_text.delta', { type: 'response.output_text.delta', item_id: item.id, output_index: 0, content_index: 0, delta: 'integration-ok' })]),
+      event('response.output_item.added', { type: 'response.output_item.added', output_index: 0,
+        item: { ...item, status: 'in_progress', ...(tool ? { arguments: '' } : { content: [] }) } }),
+      ...(tool ? toolArgs.map(delta => event('response.function_call_arguments.delta', { type: 'response.function_call_arguments.delta',
+        item_id: item.id, output_index: 0, delta })) : [event('response.output_text.delta', { type: 'response.output_text.delta', item_id: item.id,
+        output_index: 0, content_index: 0, delta: 'integration-ok' })]),
       event('response.output_item.done', { type: 'response.output_item.done', output_index: 0, item }),
       event('response.completed', { type: 'response.completed', response: { id: 'resp_fixture', object: 'response', status: 'completed', model: 'fixture-responses', output: [item], usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8 } } }),
     ];
@@ -72,13 +86,65 @@ function eventsFor(kind, tool = false) {
   return [
     event('message_start', { type: 'message_start', message: { id: 'msg_fixture', type: 'message', role: 'assistant', model: 'fixture-messages', content: [], stop_reason: null, usage: { input_tokens: 5, output_tokens: 0 } } }),
     event('content_block_start', { type: 'content_block_start', index: 0, content_block: tool ? { type: 'tool_use', id: 'call_fixture', name: 'lookup', input: {} } : { type: 'text', text: '' } }),
-    event('content_block_delta', { type: 'content_block_delta', index: 0, delta: tool ? { type: 'input_json_delta', partial_json: '{"city":"Berlin"}' } : { type: 'text_delta', text: 'integration-ok' } }),
+    ...(tool ? toolArgs.map(partial_json => event('content_block_delta', { type: 'content_block_delta', index: 0,
+      delta: { type: 'input_json_delta', partial_json } })) : [event('content_block_delta', { type: 'content_block_delta', index: 0,
+      delta: { type: 'text_delta', text: 'integration-ok' } })]),
     event('content_block_stop', { type: 'content_block_stop', index: 0 }),
     event('message_delta', { type: 'message_delta', delta: { stop_reason: tool ? 'tool_use' : 'end_turn', stop_sequence: null }, usage: { output_tokens: 3 } }),
     event('message_stop', { type: 'message_stop' }),
   ];
 }
 
+function streamData(body) {
+  return body.trim().split(/\r?\n\r?\n/).flatMap(frame => {
+    const data = frame.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trim()).join('\n');
+    return data ? [data === '[DONE]' ? data : JSON.parse(data)] : [];
+  });
+}
+function assertStream(kind, body, tool, nativeKind = kind) {
+  const events = streamData(body);
+  const match = (type) => events.filter(event => event.type === type);
+  if (kind === 'chat') {
+    assert.equal(events.at(-1), '[DONE]', body);
+    assert.equal(events.filter(x => x === '[DONE]').length, 1, body);
+    const usage = events.filter(x => x.usage?.total_tokens === 8);
+    assert.equal(usage.length, 1, body);
+    assert.equal(usage[0].usage.prompt_tokens, 5);
+    assert.equal(usage[0].usage.completion_tokens, 3);
+    const choices = events.flatMap(x => x.choices ?? []);
+    assert.equal(choices.filter(x => x.finish_reason === (tool ? 'tool_calls' : 'stop')).length, 1, body);
+    if (tool) {
+      const calls = choices.flatMap(x => x.delta?.tool_calls ?? []);
+      assert.equal(calls.find(x => x.id === 'call_fixture')?.function.name, 'lookup', body);
+      assert.deepEqual(JSON.parse(calls.map(x => x.function?.arguments ?? '').join('')), { city: 'Berlin' });
+    } else assert.equal(choices.map(x => x.delta?.content ?? '').join(''), 'integration-ok', body);
+  } else if (kind === 'responses') {
+    assert.equal(events.at(-1)?.type, 'response.completed', body);
+    assert.equal(match('response.completed').length, 1, body);
+    const { usage, output } = events.at(-1).response;
+    assert.equal(usage.input_tokens, 5);
+    assert.equal(usage.output_tokens, 3);
+    if (tool) {
+      assert.equal(output.find(x => x.call_id === 'call_fixture')?.name, 'lookup', body);
+      assert.deepEqual(JSON.parse(match('response.function_call_arguments.delta').map(x => x.delta).join('')), { city: 'Berlin' });
+    } else assert.equal(match('response.output_text.delta').map(x => x.delta).join(''), 'integration-ok', body);
+  } else {
+    assert.equal(events.at(-1)?.type, 'message_stop', body);
+    assert.equal(match('message_stop').length, 1, body);
+    const firstUsage = match('message_start')[0].message.usage;
+    const usage = match('message_delta').filter(x => x.usage?.output_tokens === 3);
+    assert.equal(usage.length, 1, body);
+    // OpenAI streams report input usage at the end. The real Go converter
+    // starts Messages at zero, then forwards the known input in message_delta.
+    assert.equal(firstUsage.input_tokens, nativeKind === 'messages' ? 5 : 0, body);
+    assert.equal(usage[0].usage.input_tokens ?? firstUsage.input_tokens, 5, body);
+    assert.equal(usage[0].delta.stop_reason, tool ? 'tool_use' : 'end_turn', body);
+    if (tool) {
+      assert.equal(match('content_block_start').find(x => x.content_block.id === 'call_fixture')?.content_block.name, 'lookup', body);
+      assert.deepEqual(JSON.parse(match('content_block_delta').map(x => x.delta.partial_json ?? '').join('')), { city: 'Berlin' });
+    } else assert.equal(match('content_block_delta').map(x => x.delta.text ?? '').join(''), 'integration-ok', body);
+  }
+}
 async function fixture(t) {
   const dir = await mkdtemp(join(tmpdir(), 'antseed-magpie-integration-'));
   const cleanup = [];
@@ -134,13 +200,14 @@ async function fixture(t) {
     if (body.fixture_mode === '503') return json(503, { error: { code: 'fixture_unavailable', message: 'fixture temporarily unavailable' } });
     if (body.fixture_mode === 'redirect') { res.writeHead(302, { location: '/redirect-target' }); return res.end(); }
     res.writeHead(200, { 'content-type': 'text/event-stream', 'x-antseed-gateway-tag': 'gateway_fixture', 'x-antseed-request-id': 'request_fixture', 'x-antseed-peer-id': peerId });
-    const events = eventsFor(kind, body.fixture_mode === 'tool');
+    const events = eventsFor(kind, body.fixture_mode === 'tool' || body.tools?.length > 0);
     res.write(events[0]);
     if (body.fixture_mode === 'cancel') {
       const timer = setInterval(() => res.write(': heartbeat\n\n'), 30);
       res.on('close', () => { clearInterval(timer); state.cancelled++; });
       return;
     }
+    if (body.fixture_mode === 'truncated') return res.end();
     for (const value of events.slice(1)) { await delay(4); res.write(value); }
     res.end();
   });
@@ -226,7 +293,8 @@ test('official Magpie Bun host: native login, dynamic catalog, usage, three stre
       const before = f.state.calls.filter(x => x.method === 'POST').length;
       const result = await host.rpc('fetch', fetchParams(f, kind, mode));
       assert.equal(result.head.status, 200);
-      assert.match(result.body, mode === 'tool' ? /lookup/ : /integration-ok/);
+      assert.equal(result.body, eventsFor(kind, mode === 'tool').join(''), 'The Bun host returns upstream SSE bytes unchanged');
+      assertStream(kind, result.body, mode === 'tool');
       assert.equal(result.head.headers['x-antseed-gateway-tag'], 'gateway_fixture');
       assert.equal(f.state.calls.filter(x => x.method === 'POST').length - before, 1, `${kind} ${mode} must dispatch once`);
       const call = f.state.calls.at(-1);
@@ -268,7 +336,7 @@ test('official Magpie Bun host: native login, dynamic catalog, usage, three stre
 test('official Magpie Bun host: status and redirect isolation, one POST, cancellation reaches upstream', { timeout: 30000 }, async t => {
   const f = await fixture(t);
   const host = await makeHost(t, f);
-  for (const [mode, status] of [['402', 402]]) {
+  for (const [mode, status] of [['402', 402], ['503', 503]]) {
     const before = f.state.calls.filter(x => x.method === 'POST').length;
     const result = await host.rpc('fetch', fetchParams(f, 'chat', mode));
     assert.equal(result.head.status, status);
@@ -279,15 +347,25 @@ test('official Magpie Bun host: status and redirect isolation, one POST, cancell
   assert.equal(redirected.head.status, 502, 'A refused redirect is a safe gateway failure');
   assert.equal(f.state.calls.filter(x => x.method === 'POST').length - beforeRedirect, 1);
   assert.equal(f.state.leaked, 0, 'gateway redirects must not receive the Antseed key');
-  let first;
-  const firstChunk = new Promise(r => { first = r; });
-  const started = host.begin('fetch', fetchParams(f, 'chat', 'cancel'), { onChunk: first });
-  await firstChunk;
-  started.cancel();
-  await started.promise;
-  for (let i = 0; i < 40 && !f.state.cancelled; i++) await delay(25);
-  assert.equal(f.state.cancelled, 1, 'Magpie abort must cancel the real upstream stream');
-  assert.equal(f.state.calls.filter(x => x.body?.fixture_mode === 'cancel').length, 1);
+  for (const kind of Object.keys(protocolFor)) {
+    const beforeTruncate = inferenceCalls(f).length;
+    const truncated = await host.rpc('fetch', fetchParams(f, kind, 'truncated'));
+    assert.equal(truncated.head.status, 200);
+    assert.equal(truncated.body, eventsFor(kind)[0], 'Neither a terminal nor usage may be invented after a short stream');
+    assert.equal(inferenceCalls(f).length - beforeTruncate, 1, 'No POST replay after receiving partial output');
+
+    const beforeCancel = f.state.cancelled;
+    const beforeDispatch = inferenceCalls(f).length;
+    let first;
+    const firstChunk = new Promise(r => { first = r; });
+    const started = host.begin('fetch', fetchParams(f, kind, 'cancel'), { onChunk: first });
+    await Promise.race([firstChunk, started.promise.then(() => { throw new Error(`${kind} stream finished before cancellation`); })]);
+    started.cancel();
+    await started.promise;
+    for (let i = 0; i < 40 && f.state.cancelled === beforeCancel; i++) await delay(25);
+    assert.equal(f.state.cancelled - beforeCancel, 1, `Magpie abort must reach the ${kind} upstream`);
+    assert.equal(inferenceCalls(f).length - beforeDispatch, 1, `${kind} abort must not dispatch twice`);
+  }
 });
 
 async function cliRun(executable, args, env, input = '') {
@@ -416,32 +494,45 @@ const goTestOptions = { timeout: 150000, skip: !binary && 'Set MAGPIE_BINARY_PAT
 test('official Magpie Go gateway: local plugin install, saved account, three HTTP APIs and tool streams', goTestOptions, async t => {
   const f = await fixture(t);
   const { gateway, headers, listed, log, web, webKey } = await makeGoGateway(t, f);
-  for (const kind of Object.keys(protocolFor)) {
-    const id = listed.data.find(x => x.id === `antseed/fixture-${kind}`)?.id;
-    assert.ok(id, `Missing automatic route for ${kind}: ${JSON.stringify(listed.data.map(x => x.id))}`);
+  for (const incoming of Object.keys(protocolFor)) for (const native of Object.keys(protocolFor)) {
+    const id = listed.data.find(x => x.id === `antseed/fixture-${native}`)?.id;
+    assert.ok(id, `Missing automatic route for ${native}: ${JSON.stringify(listed.data.map(x => x.id))}`);
     for (const mode of ['normal', 'tool']) {
-      const before = f.state.calls.filter(x => x.method === 'POST').length;
-      const response = await fetch(`${gateway}${pathFor[kind]}`, { method: 'POST', headers, body: JSON.stringify({ ...requestBody(kind, mode), model: id }), signal: AbortSignal.timeout(15000) });
-      const text = await response.text();
-      assert.equal(response.status, 200, `${kind}: ${text}\n${log()}`);
-      assert.match(text, mode === 'tool' ? /lookup/ : /integration-ok/);
-      assert.equal(f.state.calls.filter(x => x.method === 'POST').length - before, 1, `Full gateway ${kind} ${mode} makes one inference request`);
-      assert.equal(f.state.calls.at(-1).headers.authorization, 'Bearer integration-antseed-key');
-      assert.equal(f.state.calls.at(-1).body.service, undefined, 'The real Go path also removes a conflicting service override');
+      const before = inferenceCalls(f).length;
+      const response = await fetch(`${gateway}${pathFor[incoming]}`, {
+        method: 'POST', headers, body: JSON.stringify({ ...requestBody(incoming, mode), model: id }),
+        signal: AbortSignal.timeout(15000),
+      });
+      const body = await response.text();
+      const label = `${incoming} to ${native} (${mode})`;
+      assert.equal(response.status, 200, `${label}: ${body}\n${log()}`);
+      assertStream(incoming, body, mode === 'tool', native);
+      assert.equal(inferenceCalls(f).length - before, 1, `${label} must make one inference POST`);
+      const call = inferenceCalls(f).at(-1);
+      assert.equal(call.path, pathFor[native], `${label} must use the seller protocol`);
+      assert.equal(call.headers.authorization, 'Bearer integration-antseed-key');
+      assert.equal(call.body.service, undefined, 'The real Go path removes a conflicting service override');
+      if (mode === 'tool') assert.ok(call.body.tools?.length, `${label} must forward the tool as well as its response`);
+      t.diagnostic(`Go protocol ${label}: HTTP 200, one upstream POST, terminal and usage checked`);
     }
   }
-  const aborted = new AbortController();
-  const cancelBefore = f.state.calls.filter(x => x.method === 'POST').length;
-  const cancelResponse = await fetch(`${gateway}${pathFor.chat}`, { method:'POST', headers,
-    body:JSON.stringify({ ...requestBody('chat', 'cancel'), model:'antseed/fixture-chat' }), signal:aborted.signal });
-  assert.equal(cancelResponse.status, 200);
-  const cancelReader = cancelResponse.body.getReader();
-  await cancelReader.read();
-  aborted.abort();
-  await cancelReader.cancel().catch(() => {});
-  for (let i = 0; i < 50 && !f.state.cancelled; i++) await delay(25);
-  assert.equal(f.state.cancelled, 1, 'Client abort reaches upstream through the real Go gateway');
-  assert.equal(f.state.calls.filter(x => x.method === 'POST').length - cancelBefore, 1);
+  for (const kind of Object.keys(protocolFor)) {
+    const aborted = new AbortController();
+    const beforeCancel = f.state.cancelled;
+    const beforeDispatch = inferenceCalls(f).length;
+    const cancelResponse = await fetch(`${gateway}${pathFor[kind]}`, { method: 'POST', headers,
+      body: JSON.stringify({ ...requestBody(kind, 'cancel'), model: `antseed/fixture-${kind}` }),
+      signal: AbortSignal.any([aborted.signal, AbortSignal.timeout(15000)]) });
+    assert.equal(cancelResponse.status, 200);
+    const cancelReader = cancelResponse.body.getReader();
+    const firstChunk = await cancelReader.read();
+    aborted.abort();
+    await cancelReader.cancel().catch(() => {});
+    assert.ok(firstChunk.value?.length, `${kind} emitted bytes before cancel`);
+    for (let i = 0; i < 50 && f.state.cancelled === beforeCancel; i++) await delay(25);
+    assert.equal(f.state.cancelled - beforeCancel, 1, `Client ${kind} abort reaches upstream through the real Go gateway`);
+    assert.equal(inferenceCalls(f).length - beforeDispatch, 1, `Go gateway does not replay ${kind} after output`);
+  }
   for (const [kind, mode, status] of [['messages', '402', 402]]) {
     const before = f.state.calls.filter(x => x.method === 'POST').length;
     const response = await fetch(`${gateway}${pathFor[kind]}`, { method:'POST', headers,
@@ -530,12 +621,12 @@ test('official Magpie GUI model probe: managed free route recovers without relog
   assert.equal(signIn.status, 303);
   const cookie = signIn.headers.get('set-cookie')?.split(';')[0];
   assert.ok(cookie);
-  const probe = async (status, dispatches) => {
-    const inference = () => f.state.calls.filter(call => call.method === 'POST' && Object.values(pathFor).includes(call.path));
+  const probe = async (status, dispatches, model = `${peerId}@fixture-chat`) => {
+    const inference = () => inferenceCalls(f);
     const before = inference().length;
     const response = await fetch(`${web}/api/provider/test`, {
       method: 'POST', headers: { cookie, origin: web, 'content-type': 'application/json' },
-      body: JSON.stringify({ id: 'antseed', test: [`${peerId}@fixture-chat`] }), signal: AbortSignal.timeout(30000),
+      body: JSON.stringify({ id: 'antseed', test: [model] }), signal: AbortSignal.timeout(30000),
     });
     assert.equal(response.status, 200);
     const { results } = await response.json();
@@ -561,11 +652,39 @@ test('official Magpie GUI model probe: managed free route recovers without relog
   assert.deepEqual(JSON.parse(await readFile(paths.statePath, 'utf8')), stale);
   await writeState(ready);
   await probe(200, 1);
+  await probe(200, 1, '@free:fixture-chat');
   assert.equal(f.state.calls.filter(call => call.method === 'POST' && call.path === '/console/api/presets').length, 1,
     'A recovered request reuses the original hard-pinned and zero-priced preset');
   assert.equal(await readFile(paths.credentialsPath, 'utf8'), credentials);
   assert.deepEqual(JSON.parse(await readFile(paths.statePath, 'utf8')), ready);
   assert.deepEqual(JSON.parse(await readFile(receiptPath, 'utf8')), receipt);
+});
+
+test('official Magpie public Go gateway: report actual inference POSTs when a seller returns 503', goTestOptions, async t => {
+  const f = await fixture(t);
+  const { gateway, headers } = await makeGoGateway(t, f, async (authFile, customized, env, executable) => {
+    // Isolate host retry behavior from the plugin's seller-local cooldown.
+    await cliRun(executable, ['plugin', 'options', pluginPath, JSON.stringify({ ...customized, cooldownMs: 0 })], env);
+    return authFile;
+  });
+  const before = inferenceCalls(f).length;
+  const response = await fetch(`${gateway}${pathFor.chat}`, { method: 'POST', headers,
+    body: JSON.stringify({ ...requestBody('chat', '503'), model: 'antseed/fixture-chat' }),
+    signal: AbortSignal.timeout(60000) });
+  const body = await response.text();
+  const attempts = inferenceCalls(f).slice(before);
+  // The host can commit a keepalive before retries finish. Check the terminal
+  // failure separately from the HTTP status; do not require an exact retry count
+  // that would prevent a newer safer host from making just one attempt.
+  assert.ok(attempts.length > 0, 'The simulated 503 must come from an actual upstream POST');
+  assert.ok(attempts.every(call => call.path === pathFor.chat && call.body.fixture_mode === '503'));
+  assert.match(body, /fixture temporarily unavailable/, body);
+  if (response.status === 200) {
+    const events = streamData(body);
+    assert.ok(events.at(-1)?.error, body);
+    assert.ok(!events.includes('[DONE]'), 'A streamed upstream failure must not appear successful');
+  } else assert.equal(response.status, 503, body);
+  t.diagnostic(`Public Go request: HTTP ${response.status}, terminal error, ${attempts.length} inference POST(s) with seller cooldown disabled`);
 });
 
 export { fixture, requestBody, eventsFor, pathFor, protocolFor, sdkFor, model };

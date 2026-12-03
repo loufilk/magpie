@@ -8,10 +8,10 @@ import { access, chmod, mkdir, open, readFile, rename, rm, stat, writeFile } fro
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
-export const ANTSEED_CLI_VERSION = '0.1.259';
+export const ANTSEED_CLI_VERSION = '0.1.272';
 export const ANTSEED_ROUTER_VERSION = '0.1.54';
-const VERIFIER_VERSION = '0.1.10';
-const MANAGER_SHA = '4b54df7106612f7c2db9075f8b1566af9876d855cc5a99fe8cbfae9b29f88307';
+export const ANTSEED_VERIFIER_VERSION = '0.1.10';
+const MANAGER_SHA = 'b04a0da3437698f922d349b231fb796ab81e71668cc00d7d3f750601984a4ef0';
 const MANAGER_ORIGINAL = "export const PLUGINS_DIR = join(homedir(), '.antseed', 'plugins');";
 const MANAGER_REPLACEMENT = "export const PLUGINS_DIR = process.env['MAGPIE_ANTSEED_PLUGIN_DIR'] || join(homedir(), '.antseed', 'plugins');";
 const READY_FILE = 'native-ready.json';
@@ -210,7 +210,7 @@ export async function patchIsolatedPluginDirectory(runtimeDir) {
   const source = await readFile(file, 'utf8');
   if (source.includes(MANAGER_REPLACEMENT) && digest(source.replace(MANAGER_REPLACEMENT, MANAGER_ORIGINAL)) === MANAGER_SHA) return;
   if (digest(source) !== MANAGER_SHA || source.split(MANAGER_ORIGINAL).length !== 2) {
-    throw new Error('The Antseed CLI installation differs from the reviewed 0.1.259 source; refusing to patch or start it.');
+    throw new Error(`The Antseed CLI installation differs from the reviewed ${ANTSEED_CLI_VERSION} source; refusing to patch or start it.`);
   }
   await writeFile(file, source.replace(MANAGER_ORIGINAL, MANAGER_REPLACEMENT));
 }
@@ -227,6 +227,7 @@ function cleanEnv(paths, runtime, extra = {}) {
     ANTSEED_DATA_DIR: paths.dataDir,
     MAGPIE_ANTSEED_PLUGIN_DIR: runtime.runtimeDir,
     ANTSEED_SKIP_PLUGIN_UPDATE_CHECK: '1',
+    ANTSEED_NO_UPDATE_CHECK: '1',
     ANTSEED_TELEMETRY: '0',
     DO_NOT_TRACK: '1',
     NO_COLOR: '1',
@@ -248,7 +249,7 @@ async function nodeRuntimeInfo(options = {}) {
 }
 
 const runtimeReady = (node) => ({ version: 1, cli: ANTSEED_CLI_VERSION, router: ANTSEED_ROUTER_VERSION,
-  verifier: VERIFIER_VERSION, manager: MANAGER_SHA, nodePath: node.path, nodeVersion: node.version,
+  verifier: ANTSEED_VERIFIER_VERSION, manager: MANAGER_SHA, nodePath: node.path, nodeVersion: node.version,
   nodeABI: node.abi, platform: node.platform, arch: node.arch });
 
 /** Cheap install-hook probe: no npm, native loading, network, or wallet creation.
@@ -267,7 +268,7 @@ export async function isManagedRuntimeInstalled(options = {}) {
     ]);
     const expected = runtimeReady(node);
     return Object.entries(expected).every(([key, value]) => marker[key] === value)
-      && cli?.version === ANTSEED_CLI_VERSION && router?.version === ANTSEED_ROUTER_VERSION && verifier?.version === VERIFIER_VERSION
+      && cli?.version === ANTSEED_CLI_VERSION && router?.version === ANTSEED_ROUTER_VERSION && verifier?.version === ANTSEED_VERIFIER_VERSION
       && source.includes(MANAGER_REPLACEMENT) && digest(source.replace(MANAGER_REPLACEMENT, MANAGER_ORIGINAL)) === MANAGER_SHA;
   } catch { options.signal?.throwIfAborted(); return false; }
 }
@@ -299,7 +300,7 @@ export async function prepareManagedRuntime(options = {}) {
     const cli = await privateJSON(join(paths.runtimeDir, 'node_modules', '@antseed', 'cli', 'package.json'));
     const router = await privateJSON(join(paths.runtimeDir, 'node_modules', '@antseed', 'router-local', 'package.json'));
     const verifier = await privateJSON(join(paths.runtimeDir, 'node_modules', '@antseed', 'antseed-verifier', 'package.json'));
-    if (cli?.version !== ANTSEED_CLI_VERSION || router?.version !== ANTSEED_ROUTER_VERSION || verifier?.version !== VERIFIER_VERSION) {
+    if (cli?.version !== ANTSEED_CLI_VERSION || router?.version !== ANTSEED_ROUTER_VERSION || verifier?.version !== ANTSEED_VERIFIER_VERSION) {
       options.onProgress?.(`Installing Antseed CLI ${ANTSEED_CLI_VERSION} and native dependencies in its private runtime…`);
       let packageText;
       let lockText;
@@ -310,7 +311,7 @@ export async function prepareManagedRuntime(options = {}) {
         ]);
         const manifest = JSON.parse(packageText);
         const locked = JSON.parse(lockText);
-        for (const [name, version] of Object.entries({ '@antseed/cli': ANTSEED_CLI_VERSION, '@antseed/router-local': ANTSEED_ROUTER_VERSION, '@antseed/antseed-verifier': VERIFIER_VERSION })) {
+        for (const [name, version] of Object.entries({ '@antseed/cli': ANTSEED_CLI_VERSION, '@antseed/router-local': ANTSEED_ROUTER_VERSION, '@antseed/antseed-verifier': ANTSEED_VERIFIER_VERSION })) {
           if (manifest.dependencies?.[name] !== version || locked.packages?.['']?.dependencies?.[name] !== version) throw new Error('version mismatch');
         }
       } catch { throw new Error('The plugin runtime lock files are missing or inconsistent. Reinstall the complete plugin package.'); }

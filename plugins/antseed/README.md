@@ -138,9 +138,9 @@ ssh -L 3430:127.0.0.1:3430 -L 18379:127.0.0.1:18379 user@your-server
 - POSIX 下 profile 目录为 `0700`、凭据文件为 `0600`。钱包私钥由官方 Antseed 管理，不进入 Magpie 选项、模型请求或插件页面。
 - 钱包使用官方默认密钥文件保护方式。充值前，在官方 Console 完成所有者设置并备份 profile。
 
-程序版本：`@antseed/cli@0.1.259`、`@antseed/router-local@0.1.54`、`@antseed/antseed-verifier@0.1.10`；完整依赖树在 `runtime/package-lock.json`。
+程序版本：`@antseed/cli@0.1.272`、`@antseed/router-local@0.1.54`、`@antseed/antseed-verifier@0.1.10`；完整依赖树在 `runtime/package-lock.json`。参见 [0.1.272 升级与验证](docs/runtime-0.1.272.md)。
 
-Antseed 0.1.259 的插件目录默认固定在用户主目录。此插件只对自己的 CLI 安装副本增加 `MAGPIE_ANTSEED_PLUGIN_DIR` 路径入口，修改前检查完整文件 SHA-256。这样路由插件和验证器也使用独立目录。原始源码不匹配就停止启动，不修改其他 Antseed 安装。
+Antseed 0.1.272 的插件目录默认固定在用户主目录。此插件只对自己的 CLI 安装副本增加 `MAGPIE_ANTSEED_PLUGIN_DIR` 路径入口，修改前检查完整文件 SHA-256。这样路由插件和验证器也使用独立目录。原始源码不匹配就停止启动，不修改其他 Antseed 安装。
 
 升级前请用旧版本的 `magpie-antseed stop --profile <配置名>`，或原来启动该配置的服务管理器，正常停止 Gateway，并确认 Buyer 也已退出。有自定义数据根时，停止和诊断都要使用原来的 `--data-root`。
 
