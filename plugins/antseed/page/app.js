@@ -53,8 +53,11 @@ function collectSettings(previous, fields, rows) {
 const english = {
   title: 'Use the network at your price', intro: 'Connect a gateway in Providers → Antseed. Models refresh automatically; your balance and usage appear on the provider card.',
   walletTitle: 'Wallet & funding', walletBody: 'Choose “Wallet / funding console” in Antseed’s sign-in options. Use a card or Base USDC in the official console, and manage statements, budgets and multiple wallets there.',
-  routing: 'Models & routing', routingSub: 'Quotes checked before each request', preferFree: 'Prefer free offers', preferFreeHelp: 'Choose eligible zero-price sellers first, then compare paid offers.',
-  freeOnly: 'Free models only', freeOnlyHelp: 'Input, output and cache reads must all be free. Sellers may impose conditions on free allowances.',
+  diagnosticsTitle: 'No model response? Check the local runtime first',
+  diagnosticsBody: 'Run this read-only check on the computer or in the container running Magpie. Use the actual profile name. From the plugin source, use node bin/antseed-plugin.mjs in place of the command name.',
+  diagnosticsScope: 'This check does not start processes, call models or spend money. A reachable gateway does not prove discovery. If a port is busy, identify its owner before doing anything. Do not stop an unknown process or delete the wallet.',
+  routing: 'Models & routing', routingSub: 'Quotes checked before each request', preferFree: 'Prefer free offers', preferFreeHelp: 'Choose eligible zero-price sellers first. Paid offers can still be selected.',
+  freeOnly: 'Free models only', freeOnlyHelp: 'Input, output and cache reads must all be free. Managed mode also offers models marked Free only that never fall back to paid offers.',
   auto: 'Show automatic selection', autoHelp: 'Select an eligible seller before a request. Later requests avoid sellers in cooldown after a failure.',
   pinned: 'Show individual sellers', pinnedHelp: 'Model IDs include the seller ID, for fixed routes and price comparisons.',
   caps: 'Global price limits', capsHelp: 'Leave blank to use gateway settings. Enter 0 to allow zero-price offers only. All limits apply together.',

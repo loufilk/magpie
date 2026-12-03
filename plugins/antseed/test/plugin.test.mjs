@@ -411,3 +411,128 @@ test('unclassified loader failures are not converted into a retryable runtime en
   const hooks = await createProviderPlugin({}, {}, { runtime });
   await assert.rejects(hooks.auth.loader(async () => managed), /invalid runtime state/);
 });
+
+test('managed strict free text is enforced by the same Key, even if a stale quote changes at the buyer', async () => {
+  const a = { ...auth, metadata: { mode: 'managed', profile: 'test-free' } };
+  const presets = [];
+  let buyerPrice = 0;
+  let quotaReached = false;
+  let sellerDispatches = 0;
+  const statements = [];
+  const upstream = mock({ post: (_url, init) => {
+    const req = JSON.parse(init.body);
+    const preset = presets.find((row) => `@preset/${row.slug}` === req.model);
+    assert.equal(init.headers.get('authorization'), 'Bearer account-one');
+    if (!preset) {
+      assert.equal(req.model, `${B}@native-model`);
+      statements.push(1);
+      sellerDispatches++;
+      return Response.json({ ok: true });
+    }
+    assert.equal(preset.model, 'native-model', 'a literal text model plus a peer header cannot address a paid ranking service');
+    assert.equal(init.headers.get('x-antseed-pin-peer'), A);
+    assert.equal(Object.hasOwn(req, 'service'), false);
+    assert.equal(Object.hasOwn(req, 'routing'), false);
+    const policy = preset.routingPolicy;
+    assert.deepEqual(policy, { allowedPeerIds: [A], maxInputUsdPerMillion: 0, maxOutputUsdPerMillion: 0, maxCachedInputUsdPerMillion: 0 });
+    if (buyerPrice > policy.maxCachedInputUsdPerMillion) return Response.json({ error: { code: 'peer_not_allowed' } }, { status: 403 });
+    if (quotaReached) return Response.json({ error: { code: 'free_tier_exhausted' } }, { status: 429, headers: { 'retry-after': '20' } });
+    statements.push(0);
+    sellerDispatches++;
+    return Response.json({ ok: true });
+  } });
+  upstream.setModels(data(0));
+  const runtime = {
+    ensureManagedGateway: async () => ({ mode: 'managed', baseURL, apiKey: 'account-one', workspaceId: 'workspace-test' }),
+    managementRequest: async (_path, init) => {
+      if (init.method === 'GET') return Response.json(presets);
+      const row = JSON.parse(init.body);
+      assert.equal(row.systemPrompt, null);
+      assert.deepEqual(row.params, {});
+      presets.push(row);
+      return Response.json(row, { status: 201 });
+    },
+  };
+  const hooks = await createProviderPlugin({}, { dispatchCatalogTtlMs: 0 }, { ...upstream, runtime });
+  const models = await hooks.provider.models({ models: {} }, { auth: a });
+  assert.equal(models['@free:model'].name, 'Model · 仅免费');
+  const loader = await hooks.auth.loader(async () => a);
+  const invoke = (id = '@free:model', path = '/chat/completions') => loader.fetch(`${baseURL}${path}`, {
+    body: JSON.stringify({ model: id, service: `${B}@router`, routing: { prefer: 'paid' }, messages: [] }),
+  });
+  assert.equal((await invoke('@free:model', '/messages')).status, 403);
+  assert.equal(upstream.posts().length, 0);
+  assert.equal((await invoke()).status, 200);
+  assert.deepEqual(statements, [0]);
+  quotaReached = true;
+  const freeError = await invoke();
+  assert.equal(freeError.status, 429);
+  assert.equal(freeError.headers.get('retry-after'), '20');
+  assert.equal((await invoke()).status, 503, 'a free cap or exhausted quota cannot fall through to a priced seller');
+  assert.equal(upstream.posts().length, 2);
+  assert.equal(sellerDispatches, 1);
+  assert.equal((await invoke('model')).status, 200, 'normal paid fallback semantics do not change');
+  assert.deepEqual(statements, [0, 1]);
+
+  const freshHooks = await createProviderPlugin({}, { dispatchCatalogTtlMs: 0 }, { ...upstream, runtime });
+  const freshLoader = await freshHooks.auth.loader(async () => a);
+  const req = { body: JSON.stringify({ model: '@free:model', messages: [] }) };
+  buyerPrice = 0.02; // Still shown as free by /models, but current buyer checks the server-side preset.
+  assert.equal((await freshLoader.fetch(`${baseURL}/chat/completions`, req)).status, 403);
+  assert.equal(sellerDispatches, 2, 'current server policy refused before paid dispatch');
+  assert.equal(upstream.posts().length, 4);
+  upstream.setModels(data(2));
+  assert.equal((await freshLoader.fetch(`${baseURL}/chat/completions`, req)).status, 403);
+  assert.equal(upstream.posts().length, 4, 'refreshed catalog already rejects a no-longer-free route locally');
+});
+
+test('external connections cannot advertise or dispatch the strict free alias', async () => {
+  const upstream = mock();
+  upstream.setModels(data(0));
+  const hooks = await createProviderPlugin({}, {}, upstream);
+  for (const mode of ['gateway', 'buyer']) {
+    const account = { ...auth, metadata: { ...auth.metadata, mode } };
+    assert.equal(Object.hasOwn(await hooks.provider.models({ models: {} }, { auth: account }), '@free:model'), false);
+    const loader = await hooks.auth.loader(async () => account);
+    const response = await loader.fetch(`${baseURL}/chat/completions`, { body: JSON.stringify({ model: '@free:model', messages: [] }) });
+    assert.equal(response.status, 403);
+  }
+  assert.equal(upstream.posts().length, 0);
+});
+
+test('explicit managed freeOnly preserves caller model IDs and peer choice but uses the guarded literal text target', async () => {
+  for (const options of [{ freeOnly: true }, { rules: { model: { freeOnly: true } } }]) {
+    const a = { ...auth, metadata: { mode: 'managed', profile: 'test-free' } };
+    const presets = [];
+    const upstream = mock();
+    upstream.setModels(data(0).map((row) => ({
+      ...row, peers: row.peers.map((offer) => ({ ...offer, protocols: ['openai-chat-completions','anthropic-messages'] })),
+    })));
+    const runtime = {
+      ensureManagedGateway: async () => ({ mode: 'managed', baseURL, apiKey: 'account-one', workspaceId: 'workspace-test' }),
+      managementRequest: async (_path, init) => {
+        if (init.method === 'GET') return Response.json(presets);
+        const row = JSON.parse(init.body);
+        presets.push(row);
+        return Response.json(row, { status: 201 });
+      },
+    };
+    const hooks = await createProviderPlugin({}, options, { ...upstream, runtime });
+    const loader = await hooks.auth.loader(async () => a);
+    for (const [path, model] of [['/chat/completions', 'model'], ['/messages', `${A}@native-model`]]) {
+      assert.equal((await loader.fetch(`${baseURL}${path}`, { body: JSON.stringify({ model, routing: { try: 'router' }, messages: [] }) })).status, 200);
+    }
+    assert.equal(presets.length, 1, 'both callers keep the same chosen literal service and seller');
+    assert.equal(presets[0].model, 'native-model');
+    assert.deepEqual(presets[0].routingPolicy, {
+      allowedPeerIds: [A], maxInputUsdPerMillion: 0, maxOutputUsdPerMillion: 0, maxCachedInputUsdPerMillion: 0,
+    });
+    for (const post of upstream.posts()) {
+      assert.equal(post.init.headers.get('x-antseed-pin-peer'), A);
+      assert.equal(post.init.headers.get('authorization'), 'Bearer account-one');
+      const body = JSON.parse(post.init.body);
+      assert.equal(body.model, `@preset/${presets[0].slug}`);
+      assert.equal(Object.hasOwn(body, 'routing'), false);
+    }
+  }
+});

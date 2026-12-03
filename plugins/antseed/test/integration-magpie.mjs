@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { mkdtemp, mkdir, readFile, rm, stat, writeFile, copyFile } from 'node:fs/promises';
@@ -9,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
+import { normalizeRuntimePolicy, runtimePaths } from '../lib/runtime.mjs';
 
 // This suite runs the unmodified official Magpie Bun host, not a hook stub.
 // Set MAGPIE_HOST_PATH and MAGPIE_BUN to an official checkout and runnable Bun.
@@ -90,6 +92,27 @@ async function fixture(t) {
     state.calls.push({ method: req.method, path: req.url, headers: req.headers, body });
     const json = (status, value) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(value)); };
     if (req.url === '/healthz') return json(200, { ok: true });
+    if (req.url === '/status') {
+      if (!state.controller || req.headers.authorization !== `Bearer ${state.controller.token}`) return json(404, {});
+      return json(200, { running: true, generation: state.controller.generation });
+    }
+    if (req.url?.startsWith('/console/api/presets')) {
+      const policy = state.zeroPreset;
+      if (!policy || req.headers.authorization !== `Bearer ${policy.adminToken}`) return json(403, {});
+      if (req.method === 'GET' && req.url === `/console/api/presets?workspace=${policy.expected.workspaceId}`) {
+        return json(200, policy.created ? [policy.created] : []);
+      }
+      if (req.method === 'POST' && req.url === '/console/api/presets') {
+        const { slug, name, confirmEmpty, ...preset } = body;
+        if (!/^magpie-[a-f0-9]{32}$/.test(slug) || typeof name !== 'string' || confirmEmpty !== true) return json(400, {});
+        try { assert.deepEqual(preset, policy.expected); }
+        catch { return json(400, { error: 'fixture requires exact zero caps, service, workspace and one allowed peer' }); }
+        if (policy.created) return json(409, {});
+        policy.created = { slug, name, ...preset };
+        return json(200, policy.created);
+      }
+      return json(404, {});
+    }
     if (req.url === '/v1/key') return json(200, { data: {
       id: 'key_fixture', label: 'Integration', buyer_address: `0x${peerId}`,
       balance: { ...state.balance, stale: state.stale },
@@ -100,6 +123,13 @@ async function fixture(t) {
     if (req.url === '/redirect-target') { state.leaked++; return json(200, { wrong: true }); }
     const kind = Object.keys(pathFor).find(x => pathFor[x] === req.url);
     if (!kind) return json(404, { error: { message: 'fixture route not found' } });
+    if (state.zeroPreset) {
+      const { created, apiKey } = state.zeroPreset;
+      if (!created || body.model !== `@preset/${created.slug}` || req.headers['x-antseed-pin-peer'] !== peerId
+        || req.headers.authorization !== `Bearer ${apiKey}` || body.routing !== undefined) {
+        return json(403, { error: { message: 'fixture requires the authenticated, hard-pinned zero-price preset' } });
+      }
+    }
     if (body.fixture_mode === '402') return json(402, { error: { code: 'insufficient_credits', message: 'fixture no credits' } });
     if (body.fixture_mode === '503') return json(503, { error: { code: 'fixture_unavailable', message: 'fixture temporarily unavailable' } });
     if (body.fixture_mode === 'redirect') { res.writeHead(302, { location: '/redirect-target' }); return res.end(); }
@@ -273,8 +303,7 @@ async function cliRun(executable, args, env, input = '') {
   });
 }
 
-test('official Magpie Go gateway: local plugin install, saved account, three HTTP APIs and tool streams', { timeout: 150000, skip: !binary && 'Set MAGPIE_BINARY_PATH to the official CLI binary for full HTTP integration.' }, async t => {
-  const f = await fixture(t);
+async function makeGoGateway(t, f, configureAccount, recordManagedPids) {
   const host = await makeHost(t, f);
   const portable = join(f.dir, 'portable');
   const data = join(portable, 'data');
@@ -301,7 +330,8 @@ test('official Magpie Go gateway: local plugin install, saved account, three HTT
   await cliRun(executable, ['plugin', 'options', pluginPath, JSON.stringify(customized)], env);
   await cliRun(process.execPath, [dockerSeed, executable, pluginPath], env);
   assert.deepEqual(JSON.parse(await cliRun(executable, ['plugin', 'options', pluginPath], env)), customized, 'Repeated Docker startup preserves all customized ports and limits');
-  await writeFile(join(data, 'plugin-auth.json'), JSON.stringify(host.authFile), { mode: 0o600 });
+  const authFile = configureAccount ? await configureAccount(host.authFile, customized, env, executable) : host.authFile;
+  await writeFile(join(data, 'plugin-auth.json'), JSON.stringify(authFile), { mode: 0o600 });
   note('CLI plugin list result', await cliRun(executable, ['plugin', 'list'], env));
   const clientKey = 'magpie-integration-key-20261124';
   await cliRun(executable, ['gateway-key', 'add', 'integration', '--key', clientKey], env);
@@ -331,10 +361,39 @@ test('official Magpie Go gateway: local plugin install, saved account, three HTT
   sandboxArgs.push('--unshare-pid', '--proc', '/proc', '--dev', '/dev', '--chdir', portable);
   // Current Magpie does not allow errors=pass on Provider plugins. The
   // plugin cannot control Magpie's outer retry/fallback policy.
-  const child = spawn('bwrap', [...sandboxArgs, executable, 'serve', `--web=127.0.0.1:${webPort}`], { cwd: portable, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  let command = [executable, 'serve', `--web=127.0.0.1:${webPort}`];
+  const pidFile = join(f.dir, 'managed-fixture-pids');
+  const startFile = join(f.dir, 'managed-fixture-start');
+  if (recordManagedPids) {
+    // Dedicated, inert stand-ins share Magpie's temporary PID namespace. Its
+    // real ownership gate must observe a live receipt PID before attaching.
+    // The namespace reaps both stand-ins on gateway exit.
+    command = ['/bin/sh', '-eu', '-c', `
+      sleep 180 </dev/null >/dev/null 2>&1 & gateway_pid=$!
+      sleep 180 </dev/null >/dev/null 2>&1 & buyer_pid=$!
+      printf '%s %s\n' "$gateway_pid" "$buyer_pid" > "$1.tmp"
+      mv "$1.tmp" "$1"
+      while [ ! -s "$2" ]; do sleep .03; done
+      shift 2
+      exec "$@"
+    `, 'managed-fixture', pidFile, startFile, ...command];
+  }
+  const child = spawn('bwrap', [...sandboxArgs, ...command], { cwd: portable, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let log = '';
   child.stdout.on('data', b => { log += b; note('GO stdout', b.toString().slice(0, 2000)); }); child.stderr.on('data', b => { log += b; note('GO stderr', b.toString().slice(0, 2000)); });
   f.cleanup.push(async () => { child.kill('SIGTERM'); await Promise.race([once(child, 'exit').catch(() => {}), delay(2000)]); if (child.exitCode == null) child.kill('SIGKILL'); });
+  if (recordManagedPids) {
+    let pids;
+    for (let i = 0; i < 200 && !pids; i++) {
+      if (child.exitCode !== null) throw new Error(`Magpie exited before its fixture PIDs were ready: ${log}`);
+      try { pids = (await readFile(pidFile, 'utf8')).trim().split(' ').map(Number); }
+      catch (error) { if (error.code !== 'ENOENT') throw error; await delay(20); }
+    }
+    assert.ok(pids?.length === 2 && pids.every(pid => Number.isSafeInteger(pid) && pid > 0) && pids[0] !== pids[1],
+      'Managed test uses only its two distinct, live fixture PIDs');
+    await recordManagedPids(...pids);
+    await writeFile(startFile, 'start\n', { mode: 0o600 });
+  }
   const gateway = `http://127.0.0.1:${port}`;
   const headers = { authorization: `Bearer ${clientKey}`, 'content-type': 'application/json' };
   let listed;
@@ -349,6 +408,14 @@ test('official Magpie Go gateway: local plugin install, saved account, three HTT
   }
   if (!listed?.data?.some(x => x.id.includes('fixture-chat'))) note('GO gateway readiness failure', JSON.stringify(listed), log);
   assert.ok(listed?.data?.some(x => x.id.includes('fixture-chat')), `Full Magpie gateway did not list the Antseed plugin: ${JSON.stringify(listed)}\n${log}`);
+  return { gateway, headers, listed, log: () => log, web: `http://127.0.0.1:${webPort}`, webKey: env.MAGPIE_WEB_KEY };
+}
+
+const goTestOptions = { timeout: 150000, skip: !binary && 'Set MAGPIE_BINARY_PATH to the official CLI binary for full HTTP integration.' };
+
+test('official Magpie Go gateway: local plugin install, saved account, three HTTP APIs and tool streams', goTestOptions, async t => {
+  const f = await fixture(t);
+  const { gateway, headers, listed, log, web, webKey } = await makeGoGateway(t, f);
   for (const kind of Object.keys(protocolFor)) {
     const id = listed.data.find(x => x.id === `antseed/fixture-${kind}`)?.id;
     assert.ok(id, `Missing automatic route for ${kind}: ${JSON.stringify(listed.data.map(x => x.id))}`);
@@ -356,7 +423,7 @@ test('official Magpie Go gateway: local plugin install, saved account, three HTT
       const before = f.state.calls.filter(x => x.method === 'POST').length;
       const response = await fetch(`${gateway}${pathFor[kind]}`, { method: 'POST', headers, body: JSON.stringify({ ...requestBody(kind, mode), model: id }), signal: AbortSignal.timeout(15000) });
       const text = await response.text();
-      assert.equal(response.status, 200, `${kind}: ${text}\n${log}`);
+      assert.equal(response.status, 200, `${kind}: ${text}\n${log()}`);
       assert.match(text, mode === 'tool' ? /lookup/ : /integration-ok/);
       assert.equal(f.state.calls.filter(x => x.method === 'POST').length - before, 1, `Full gateway ${kind} ${mode} makes one inference request`);
       assert.equal(f.state.calls.at(-1).headers.authorization, 'Bearer integration-antseed-key');
@@ -382,8 +449,7 @@ test('official Magpie Go gateway: local plugin install, saved account, three HTT
     assert.equal(response.status, status, await response.text());
     assert.equal(f.state.calls.filter(x => x.method === 'POST').length - before, 1, `${status} fixture is dispatched once by the actual Go gateway`);
   }
-  const web = `http://127.0.0.1:${webPort}`;
-  const signIn = await fetch(`${web}/?k=${env.MAGPIE_WEB_KEY}`, { redirect:'manual' });
+  const signIn = await fetch(`${web}/?k=${webKey}`, { redirect:'manual' });
   assert.equal(signIn.status, 303);
   const cookie = signIn.headers.get('set-cookie')?.split(';')[0];
   assert.ok(cookie);
@@ -411,6 +477,95 @@ test('official Magpie Go gateway: local plugin install, saved account, three HTT
   const exposedOptions = await optsResponse.text();
   assert.ok(!exposedOptions.includes('integration-antseed-key'));
   assert.ok(!exposedOptions.includes(f.baseURL));
+});
+
+test('official Magpie GUI model probe: managed free route recovers without relogin, replay or credential changes', goTestOptions, async t => {
+  const f = await fixture(t);
+  const oldBuyer = createServer((_req, res) => res.writeHead(404).end());
+  oldBuyer.listen(0, '127.0.0.1');
+  await once(oldBuyer, 'listening');
+  f.cleanup.push(async () => { oldBuyer.closeAllConnections(); await new Promise(r => oldBuyer.close(r)); });
+  const buyerPort = oldBuyer.address().port;
+  const gatewayPort = Number(new URL(f.baseURL).port);
+  const dataRoot = join(f.dir, 'managed-probe');
+  const profile = 'probe';
+  const apiKey = 'antseed_fixture_probe_key';
+  const paths = runtimePaths({ dataRoot, profile });
+  const writeState = state => writeFile(paths.statePath, JSON.stringify(state), { mode: 0o600 });
+  const adminToken = 'antseed_admin_fixture_probe';
+  const workspaceId = 'fixture-workspace';
+  const credentials = JSON.stringify({ version: 1, apiKey, adminToken, keyId: 'fixture-key', workspaceId });
+  f.state.zeroPreset = { adminToken, apiKey, expected: {
+    workspaceId, model: 'fixture-chat', systemPrompt: null, params: {},
+    routingPolicy: { allowedPeerIds: [peerId], maxInputUsdPerMillion: 0, maxOutputUsdPerMillion: 0, maxCachedInputUsdPerMillion: 0 },
+  } };
+  const ready = {
+    version: 2, phase: 'ready', token: randomBytes(32).toString('hex'), generation: randomBytes(16).toString('hex'),
+    ownerPid: 2147483647, controlPort: gatewayPort, gatewayPort, buyerPort,
+    policyHash: createHash('sha256').update(JSON.stringify(normalizeRuntimePolicy({
+      freeOnly: true, preferFreePeers: true, maxInputUsdPerMillion: 0.5,
+    }))).digest('hex'),
+  };
+  await mkdir(paths.dataDir, { recursive: true, mode: 0o700 });
+  await writeFile(paths.credentialsPath, credentials, { mode: 0o600 });
+  f.state.controller = ready;
+  const receiptPath = join(paths.profileDir, `runtime-buyer-${ready.generation}.json`);
+  let receipt;
+  const { web, webKey } = await makeGoGateway(t, f, async (authFile, customized, env, executable) => {
+    // An unavailable Node path ensures a regression cannot invoke npm or
+    // start a real Buyer. Zero-price execution uses the fixture's preset API.
+    await cliRun(executable, ['plugin', 'options', pluginPath, JSON.stringify({ ...customized, freeOnly: true, rules: {} })], env);
+    const account = Object.values(authFile).find(value => value.type === 'api');
+    assert.ok(account, 'The official install path saved an Antseed account');
+    account.key = apiKey;
+    Object.assign(account.metadata, { mode: 'managed', dataRoot, profile, gatewayPort, buyerPort, nodePath: join(f.dir, 'no-real-node') });
+    return authFile;
+  }, async (gatewayPid, buyerPid) => {
+    ready.childPid = gatewayPid;
+    receipt = { version: 1, generation: ready.generation, gatewayPid, buyerPid, phase: 'owned' };
+    await writeFile(receiptPath, JSON.stringify(receipt), { mode: 0o600 });
+    await writeState(ready);
+  });
+  const signIn = await fetch(`${web}/?k=${webKey}`, { redirect: 'manual' });
+  assert.equal(signIn.status, 303);
+  const cookie = signIn.headers.get('set-cookie')?.split(';')[0];
+  assert.ok(cookie);
+  const probe = async (status, dispatches) => {
+    const inference = () => f.state.calls.filter(call => call.method === 'POST' && Object.values(pathFor).includes(call.path));
+    const before = inference().length;
+    const response = await fetch(`${web}/api/provider/test`, {
+      method: 'POST', headers: { cookie, origin: web, 'content-type': 'application/json' },
+      body: JSON.stringify({ id: 'antseed', test: [`${peerId}@fixture-chat`] }), signal: AbortSignal.timeout(30000),
+    });
+    assert.equal(response.status, 200);
+    const { results } = await response.json();
+    assert.equal(results?.length, 1, JSON.stringify(results));
+    const [result] = results;
+    assert.equal(result.ok, status === 200, JSON.stringify(result));
+    assert.equal(result.status, status, JSON.stringify(result));
+    assert.equal(inference().length - before, dispatches, 'Count actual upstream POSTs, not client attempts');
+    if (dispatches) {
+      assert.equal(inference().at(-1).path, pathFor.chat);
+      assert.equal(inference().at(-1).headers.authorization, `Bearer ${apiKey}`);
+    }
+    t.diagnostic(`GUI probe: HTTP ${response.status}, upstream status ${result.status}, ${dispatches} upstream POST(s), ${result.ms} ms`);
+    return result;
+  };
+  await probe(200, 1);
+  // The recorded owner died, but both old loopback ports are still listening.
+  const stale = { ...ready, childPid: 2147483646, controlPort: buyerPort, generation: randomBytes(16).toString('hex') };
+  await writeState(stale);
+  const blocked = await probe(503, 0);
+  assert.match(JSON.stringify(blocked), /ports? .*occupied|occupied .*ports?/i, 'A busy retired runtime is not a sign-in failure');
+  assert.equal(await readFile(paths.credentialsPath, 'utf8'), credentials);
+  assert.deepEqual(JSON.parse(await readFile(paths.statePath, 'utf8')), stale);
+  await writeState(ready);
+  await probe(200, 1);
+  assert.equal(f.state.calls.filter(call => call.method === 'POST' && call.path === '/console/api/presets').length, 1,
+    'A recovered request reuses the original hard-pinned and zero-priced preset');
+  assert.equal(await readFile(paths.credentialsPath, 'utf8'), credentials);
+  assert.deepEqual(JSON.parse(await readFile(paths.statePath, 'utf8')), ready);
+  assert.deepEqual(JSON.parse(await readFile(receiptPath, 'utf8')), receipt);
 });
 
 export { fixture, requestBody, eventsFor, pathFor, protocolFor, sdkFor, model };

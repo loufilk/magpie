@@ -3,7 +3,12 @@ import { buildCatalog, normalizeOptions, selectRoute } from './catalog.mjs';
 
 export const PROVIDER_ID = 'antseed';
 const DEFAULT_BASE = 'http://127.0.0.1:8377/v1';
-const REQUEST_PATHS = new Set(['/chat/completions', '/responses', '/messages']);
+const REQUEST_PROTOCOLS = Object.freeze({
+  '/chat/completions': 'openai-chat-completions',
+  '/responses': 'openai-responses',
+  '/messages': 'anthropic-messages',
+});
+const REQUEST_PATHS = new Set(Object.keys(REQUEST_PROTOCOLS));
 const FORWARDED_HEADERS = new Set(['accept', 'content-type', 'anthropic-version', 'anthropic-beta', 'openai-beta', 'x-request-id', 'x-client-request-id', 'idempotency-key']);
 const own = (o, k) => Object.prototype.hasOwnProperty.call(o ?? {}, k);
 const record = (v) => v && typeof v === 'object' && !Array.isArray(v);
@@ -11,6 +16,7 @@ const defaultRuntime = () => import('./runtime.mjs');
 const RUNTIME_UNAVAILABLE = new Set([
   'antseed_runtime_ports_busy', 'antseed_runtime_stopping',
   'antseed_runtime_owner_alive', 'antseed_runtime_recovery_required',
+  'antseed_runtime_free_policy_conflict',
 ]);
 const runtimeUnavailable = error => RUNTIME_UNAVAILABLE.has(error?.code);
 function managedIdentity(auth, options) {
@@ -146,7 +152,7 @@ async function readEndpoint(connection, path, { fetchImpl = globalThis.fetch, ti
 export async function fetchCatalog(connection, options = {}, dependencies = {}, signal) {
   const opts = normalizeOptions(options);
   const payload = await readEndpoint(connection, '/models?type=text', { ...dependencies, timeoutMs: opts.discoveryTimeoutMs, signal });
-  try { return buildCatalog(payload?.data, connection.baseURL, opts); }
+  try { return buildCatalog(payload?.data, connection.baseURL, opts, { managedGateway: connection.mode === 'managed' }); }
   catch { throw errorWith('Antseed 模型目录格式不正确，已停止派发请求。', 502, 'antseed_invalid_catalog'); }
 }
 
@@ -364,8 +370,9 @@ export async function createProviderPlugin(input = {}, rawOptions = {}, dependen
               const dispatchURL = identity ? `${current.baseURL}${target.url.slice(connection.baseURL.length)}` : target.url;
               const catalog = await readCatalog(current, signal);
               const state = stateFor(current);
-              const selected = selectRoute(catalog, body.model, options, state.cooldowns, clock());
+              const selected = selectRoute(catalog, body.model, options, state.cooldowns, clock(), REQUEST_PROTOCOLS[path]);
               if (current.mode === 'managed') {
+                if (selected.strictFree || selected.policy?.freeOnly) delete body.routing;
                 const prepare = dependencies.prepareManagedRoute ?? (await import('./managed-policy.mjs')).prepareManagedRoute;
                 body.model = await prepare(current, selected, options, runtimeOptions(options, currentAuth.metadata, signal), await getRuntime(), signal);
               } else body.model = selected.id;

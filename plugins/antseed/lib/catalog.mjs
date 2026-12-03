@@ -7,6 +7,7 @@ export const PROTOCOL_NPM = Object.freeze({
   'openai-responses': '@ai-sdk/openai',
   'openai-chat-completions': '@ai-sdk/openai-compatible',
 });
+const STRICT_FREE_PREFIX = '@free:';
 const LIMIT_KEYS = ['maxInputUsdPerMillion', 'maxOutputUsdPerMillion', 'maxCachedInputUsdPerMillion'];
 const RULE_KEYS = new Set([...LIMIT_KEYS, 'freeOnly', 'maxMultiplier']);
 const own = (o, k) => Object.prototype.hasOwnProperty.call(o ?? {}, k);
@@ -140,6 +141,20 @@ export function offerAllowed(entry, offer, options) {
 function protocols(offer) {
   return new Set([offer.protocol, ...(Array.isArray(offer.protocols) ? offer.protocols : [])].filter((p) => own(PROTOCOL_NPM, p)));
 }
+// A strict route must never use Antseed's paid ranking-service syntax, its
+// default-router alias, or a service whose bill includes non-token units.
+export function strictFreeTextService(route) {
+  const id = route?.offers?.[0]?.serviceId;
+  if (!saneId(id) || id.length > 200 || id !== id.trim() || id.includes('@') || id.toLowerCase() === 'antseed') return null;
+  if (!route.offers.every((offer) => offer.serviceId === id && (!offer.type || offer.type === 'text')
+    && protocols(offer).size > 0 && isFreeOffer(offer)
+    && (offer.unitBillingModels == null || record(offer.unitBillingModels) && !Object.keys(offer.unitBillingModels).length))) return null;
+  return id;
+}
+
+function routeSpeaks(route, protocol) {
+  return route.offers.every((offer) => protocols(offer).has(protocol));
+}
 export function npmFor(offers) {
   for (const protocol of Object.keys(PROTOCOL_NPM)) if (offers.length && offers.every((offer) => protocols(offer).has(protocol))) return PROTOCOL_NPM[protocol];
   return PROTOCOL_NPM['openai-chat-completions'];
@@ -177,7 +192,7 @@ function modelRow(id, name, baseURL, offers, auto = false) {
 }
 
 /** routes are private to the plugin; only models is exposed to Magpie. */
-export function buildCatalog(data, baseURL, rawOptions = {}) {
+export function buildCatalog(data, baseURL, rawOptions = {}, { managedGateway = false } = {}) {
   const options = normalizeOptions(rawOptions);
   if (!Array.isArray(data)) throw new TypeError('Antseed /v1/models did not return a data array');
   if (data.length > 10000) throw new TypeError('Antseed catalog is too large');
@@ -210,16 +225,34 @@ export function buildCatalog(data, baseURL, rawOptions = {}) {
     if (options.includeAutoRoutes && eligible.length) {
       models[entry.id] = modelRow(entry.id, entry.name || entry.id, baseURL, eligible.flatMap((g) => g.offers), true);
       routes.set(entry.id, { auto: true, candidates: eligible });
+      // This namespace cannot collide with a public catalog id or a peer pin.
+      // Never promise server-enforced zero spend on unmanaged destinations.
+      const id = STRICT_FREE_PREFIX + entry.id;
+      if (managedGateway && saneId(id)) {
+        const candidates = eligible.filter(strictFreeTextService).map((route) => ({ ...route, strictFree: true }));
+        const preferredProtocol = Object.keys(PROTOCOL_NPM).find((protocol) => candidates.some((route) => routeSpeaks(route, protocol)));
+        if (preferredProtocol) {
+          const nativeOffers = candidates.filter((route) => routeSpeaks(route, preferredProtocol)).flatMap((route) => route.offers);
+          models[id] = {
+            ...modelRow(id, entry.name || entry.id, baseURL, nativeOffers),
+            name: `${entry.name || entry.id} · 仅免费`,
+            strictFree: true,
+          };
+          routes.set(id, { auto: true, strictFree: true, candidates });
+        }
+      }
     }
   }
   return { models, routes };
 }
 
 /** Select exactly one seller before sending a paid POST. Never replay a POST. */
-export function selectRoute(catalog, model, options, cooldowns = new Map(), now = Date.now()) {
+export function selectRoute(catalog, model, options, cooldowns = new Map(), now = Date.now(), requestProtocol) {
   const route = catalog.routes.get(model);
   if (!route) throw Object.assign(new Error('该模型当前没有符合采购报价、供应商和模型限制的可用卖家，请刷新模型目录。'), { status: 403, code: 'antseed_route_unavailable' });
-  const candidates = route.candidates.filter((c) => (cooldowns.get(c.id) ?? 0) <= now);
+  const compatible = route.strictFree ? route.candidates.filter((c) => routeSpeaks(c, requestProtocol)) : route.candidates;
+  if (!compatible.length) throw Object.assign(new Error('仅免费模型没有支持此接口协议的零价文本卖家，本次请求未派发。'), { status: 403, code: 'antseed_free_protocol_unavailable' });
+  const candidates = compatible.filter((c) => (cooldowns.get(c.id) ?? 0) <= now);
   if (!candidates.length) throw Object.assign(new Error('该模型的合格卖家正在故障冷却期，请稍后重试。'), { status: 503, code: 'antseed_seller_cooldown' });
   candidates.sort((a, b) => (options.preferFree ? Number(b.free) - Number(a.free) : 0)
     || (a.cost ? a.cost.input + a.cost.output : Infinity) - (b.cost ? b.cost.input + b.cost.output : Infinity)

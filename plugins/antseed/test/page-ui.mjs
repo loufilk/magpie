@@ -25,10 +25,21 @@ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
 const browser=await chromium.launch({headless:true,...(process.env.PLAYWRIGHT_CHROMIUM_PATH?{executablePath:process.env.PLAYWRIGHT_CHROMIUM_PATH}:{})});
 try{
   const page=await browser.newPage({viewport:{width:1280,height:1200}});
+  const requests=[];
+  page.on('request',request=>requests.push(request.url()));
   page.on('pageerror',error=>captured.push(error.message));
   await page.goto(`http://127.0.0.1:${server.address().port}`);
   await page.locator('#save').waitFor();
   await page.waitForFunction(()=>!document.querySelector('#save').disabled);
+  const diagnostic = page.locator('#runtime-diagnostics');
+  const summary = diagnostic.locator('summary');
+  assert.match(await summary.innerText(), /模型无响应/);
+  const beforeExpand = requests.length;
+  await summary.focus();
+  await summary.press('Enter');
+  assert.ok(await diagnostic.evaluate(node=>node.open));
+  assert.match(await diagnostic.locator('pre').innerText(), /magpie-antseed diagnose --profile default --json/);
+  assert.equal(requests.length,beforeExpand,'read-only guide must not make browser requests');
   await page.locator('#maxInputUsdPerMillion').fill('0');
   await page.locator('#maxOutputUsdPerMillion').fill('0.2');
   await page.locator('#add-rule').click();
@@ -49,12 +60,13 @@ try{
   await page.screenshot({path:join(output,'mobile-dark.png'),fullPage:true});
   await page.evaluate(()=>window.changeTheme({dark:false,lang:'en'}));
   assert.equal(await page.locator('#save').innerText(),'Save settings');
+  assert.match(await summary.innerText(), /Check the local runtime/);
   await page.locator('#allowedPeers').fill('invalid-peer');
   await page.waitForFunction(()=>!document.querySelector('#save').disabled);
   await page.locator('#save').click();
   assert.match(await page.locator('#status').innerText(),/Invalid peer ID/);
   assert.deepEqual(captured,[]);
-  console.log('Page UI passed: desktop/mobile, light/dark, Chinese/English, saving strict zero/ratio limits, invalid peer rejection and no horizontal overflow.');
+  console.log('Page UI passed: desktop/mobile, light/dark, Chinese/English, keyboard-accessible diagnostic guide with no fetch, saving strict zero/ratio limits, invalid peer rejection and no horizontal overflow.');
 }finally{
   await browser.close();
   server.closeAllConnections();await new Promise(resolve=>server.close(resolve));

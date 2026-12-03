@@ -80,7 +80,7 @@ node bin/antseed-network-diagnose.mjs --help
 
 ## 一键诊断（运行在实际 Buyer 的网络命名空间）
 
-进入仓库的 plugins/antseed 目录，使用现有已启动的托管 profile：
+下方是更新后的操作方式；前面有日期的表格与日志仍对应当时的提交。进入仓库的 plugins/antseed 目录，使用现有托管 profile：
 
 ~~~bash
 set -o pipefail
@@ -89,7 +89,19 @@ node bin/antseed-network-diagnose.mjs --profile default --seconds 330 \
   | tee antseed-network-diagnostic.jsonl
 ~~~
 
-也可以用 --data-root、--config、--buyer-port 显式指定非默认目录或裸 Buyer。默认从 runtime.json/settings.json 推断 Buyer 端口。建议持续观察一个完整刷新周期。诊断脚本只 GET 本机 status/peers/models 和公共缓存接口，使用 UDP KRPC ping/get_peers 检测 bootstrap；不启动 Buyer、不读出私钥/API key、不更改配置、不派发推理。
+可以用 `--data-root`、`--config`、`--buyer-port` 指定非默认目录或裸 Buyer。默认轮询 profile 的实际 Buyer 端口，对短暂拒绝连接或启动错误有界等待；`--seconds 0` 只采样一次。默认仅做本地 UDP loopback 和 Buyer GET，先读 status，有已发现的 peer 才查目录，避免空缓存时主动触发发现。目录请求使用已有 Buyer；若并发清空其缓存，Buyer 自身仍可能进行发现。脚本不主动发刷新命令，不启动进程、不输出私钥/API key、不改配置、不派发推理。
+
+查指定模型或现用固定线路：
+
+~~~bash
+node bin/antseed-network-diagnose.mjs --profile default --seconds 90 \
+  --model deepseek-v4-flash --free-only --max-age-ms 600000
+# --model 也可以指定完整的 <peerId>@<serviceId>。
+~~~
+
+`--free-only` 仅筛选本次诊断的报价，不改变设置；`--max-age-ms` 要求 Buyer 的 `peersUpdatedAt` 快照年龄可验证且在范围内。目标诊断对照本地 Buyer 的普通目录和 `scope=network` 公告目录，并应用可读取的采购门槛。固定线路不会因为自动路由目录里的过滤结果而被认定不存在。输出区分无公告、被筛掉、价格或质押资格未确认、快照过期/时间未知，以及本地公告可选但尚未推理验证。目录未出现某线路不表示已经验证卖家离线。
+
+明确需要公网路径排查时可添加 `--probe-public`，它会访问官方/备用 DHT 及 Antscan 快照。配置禁止官方 bootstrap 或配置不可读时，即使显式请求也不走公网。快照只作为独立市场线索，不参与本地候选或退出码。
 
 在已运行的现有 Docker 容器内执行新脚本（不需要重建/重启，保留现有 catalog 模块）：
 
@@ -101,7 +113,7 @@ docker exec -i -w /opt/magpie-antseed/bin magpie-antseed \
   < bin/antseed-network-diagnose.mjs
 ~~~
 
-脚本输出 JSONL。exit 0 表示最后一次采样的 DHT 节点及 peer 计数均为有效正整数；2 表示发现验收未通过；1 表示脚本异常。真实推理通过单独的固定模型请求验收。catalog 输出复用 lib/catalog.mjs 的价格和同 peer/service 多 provider 筛选逻辑；缺少参考价不列入 below005；0.05 本身不列入严格低于 0.05 的名单。free 列出公告零价线路，包括要求质押的候选，stakersOnly 字段单独标记。没有真实目录时不会生成虚构线路。
+脚本输出 JSONL。不指定目标时，退出 `0` 仍表示最后采样的 DHT 和 peer 计数均为有效正整数。指定目标时，退出 `0` 仅表示本地目录找到经可读取条件筛选的候选；`2` 表示诊断未满足对应条件，`1` 表示异常。所有结果仍为 `inferenceVerified:false`，真实推理需要单独验收。catalog 输出复用 lib/catalog.mjs 的价格和同 peer/service 多 provider 筛选逻辑；缺少参考价不列入 below005；0.05 本身不列入严格低于 0.05 的名单。free 列出公告零价线路，包括要求质押的候选，stakersOnly 字段单独标记。没有真实目录时不会生成虚构线路。
 
 ## 分阶段判断
 
@@ -116,7 +128,7 @@ docker exec -i -w /opt/magpie-antseed/bin magpie-antseed \
 | 诊断输出 peers>0、模型为空 | 检查模型元数据、协议、健康状态、策略过滤与 Base RPC；信任 60/0 对比只在隔离配置进行 |
 | 免费报价存在、推理失败 | 区分 staking-only、限额、429、连接/模型错误；不能把 paid/free allowance 当零单价 |
 
-注意：脚本本身的 raw KRPC probe 独立于 Buyer config。KRPC reply 是网络可达证据，不等于完成 DHT 多跳遍历或签名验证。Docker bridge 不是必然不可用；先比较 host 和实际容器网络，再检查 DNS、UDP NAT、TCP metadata/signaling 和 WebRTC/ICE。不要盲目对公网开放本地 Gateway、Buyer、Magpie 管理端口。
+注意：显式开启的公网 raw KRPC 探测不模拟 Buyer 的实际引导路径。KRPC reply 是网络可达证据，不等于完成 DHT 多跳遍历或签名验证。Docker bridge 不是必然不可用；先比较 host 和实际容器网络，再检查 DNS、UDP NAT、TCP metadata/signaling 和 WebRTC/ICE。不要盲目对公网开放本地 Gateway、Buyer、Magpie 管理端口。
 
 ## 隔离 Buyer 的免费验收流程
 

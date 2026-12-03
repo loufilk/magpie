@@ -142,15 +142,31 @@ ssh -L 3430:127.0.0.1:3430 -L 18379:127.0.0.1:18379 user@your-server
 
 Antseed 0.1.259 的插件目录默认固定在用户主目录。此插件只对自己的 CLI 安装副本增加 `MAGPIE_ANTSEED_PLUGIN_DIR` 路径入口，修改前检查完整文件 SHA-256。这样路由插件和验证器也使用独立目录。原始源码不匹配就停止启动，不修改其他 Antseed 安装。
 
-如果提示“启动中断，尚未记录子进程 PID”，先在系统进程管理器确认该 profile 的 Antseed Gateway 和 Buyer 均已退出，再删除报错列出的 `runtime.json` 并重新初始化。保留 `credentials.json` 和 `antseed` 钱包目录，原钱包与 API Key 会继续复用。
+升级前请用旧版本的 `magpie-antseed stop --profile <配置名>`，或原来启动该配置的服务管理器，正常停止 Gateway，并确认 Buyer 也已退出。有自定义数据根时，停止和诊断都要使用原来的 `--data-root`。
+
+如果诊断显示 `recovery-required`（错误码 `antseed_runtime_recovery_required`），说明插件未能确认上一次 Buyer 已退出。旧版启动记录、启动中断和异常退出都可能触发。只有通过原服务管理器或系统进程管理器，确认**同一配置的 Gateway 和 Buyer 均已退出**之后，才可备份并移走该配置的 `<数据根目录>/profiles/<配置名>/runtime.json`，再使用原配置重试。如果无法确认，保留记录并停止操作。不要删除 `credentials.json` 或 `antseed/` 钱包目录。
+
+### 只读运行诊断
+
+在实际运行 Magpie 的电脑或容器内执行，配置名和自定义数据根需与原托管账号一致：
+
+```sh
+magpie-antseed diagnose --profile default --json
+# 从源码目录 plugins/antseed 运行同样检查：
+node bin/antseed-plugin.mjs diagnose --profile default --json
+```
+
+如果 GitHub 插件安装未把 `magpie-antseed` 加入终端 PATH，使用上面的源码方式。如果设置过自定义数据根，传入相同的 `--data-root`。去掉 `--json` 可读简短说明。该命令只检查本机托管状态，控制器确认运行时再无凭据读取本机 `/healthz`。不会安装、启动或停止进程，不会写配置或钱包，不发推理或支付请求。输出不含用户路径、Key、钱包地址、进程 ID 或原始错误文本。检查失败时不要发送 `runtime.json`、`credentials.json` 或整个诊断目录。
+
+`gateway-responding` 仅表示网关健康检查有响应，不代表 Buyer 已发现卖家，也不能证明某个模型可以调用。网关正常但目录为空时，到 [网络诊断说明](docs/network-verification-20261125.md) 排查发现和目录；外接 Gateway 或裸 Buyer 不使用本机托管诊断。
 
 ### 进程停止 / 端口占用报错
 
-这类报错来自本机 Antseed 尚未就绪，发生在模型请求派发之前，不代表所选模型的 OpenAI 协议不兼容。确认旧进程已退出但端口仍未释放时，插件会在同一 profile 锁内最多等候 10 秒；释放后复用原钱包和 Key。持续占用、旧进程仍存活或缺少子进程身份时会保留状态并停止，不强杀进程，也不删除钱包。Buyer 是独立子进程，Gateway 退出不代表 Buyer 已退出；插件不会改用其他端口绕过这项保护。
+这类报错来自本机 Antseed 尚未就绪，发生在模型请求派发之前，不代表所选模型的 OpenAI 协议不兼容。Buyer 是独立子进程，可能先关闭端口，再收尾退出。插件以同一次启动记录中的 Buyer 正常退出凭据为准，并在原配置锁内等待旧端口释放（等待窗口为 10 秒）。**端口空闲或 Gateway 退出都不够。** 如果缺少退出凭据、进程仍在运行或端口持续占用，插件会保留状态，不会改用其他端口、强杀进程或删除钱包。
 
-推理入口会用 503 和 `x-antseed-dispatch-state: not-submitted` 标记这类未派发失败；不会立即重复等待，也不会重发已经提交的模型请求。排除占用后下一次请求可重新检查就绪，同一托管 profile 的安全重启不需要重新登录。请在系统中核对该 profile 的进程及占用端口；不明进程不能当作残留直接杀掉，也不能仅删除 `runtime.json` 绕过占用保护。
+推理入口会用 503 和 `x-antseed-dispatch-state: not-submitted` 标记这类未派发失败；不会立即重复等待，也不会重发已经提交的模型请求。退出已验证且端口释放后，下一次请求可以复用同一钱包和 Key，无需重新登录。不要按记录中的 PID 直接杀进程，也不要用移走记录的方法绕过端口占用。
 
-免费测试请打开「仅免费」(`freeOnly`)，或对该模型设置 `freeOnly: true`。「优先免费」(`preferFree`) 不是零费用保证：如果没有启用「仅免费」，后续使用自动选商入口的新请求仍可能选到符合限价的付费卖家。指定 `<peer>@<service>` 的入口不会换卖家。外部 Gateway / Buyer 还需在其 Console 对齐派发时的采购规则。
+免费测试时，托管账号可选标有「仅免费」的 `@free:<模型 ID>` 入口，或开启全局「仅免费」(`freeOnly`) / 对该模型设置 `freeOnly: true`。「优先免费」(`preferFree`) 不是零费用保证：如果没有启用「仅免费」，后续使用自动选商入口的新请求仍可能选到符合限价的付费卖家。指定 `<peer>@<service>` 的入口不会换卖家。外部 Gateway / Buyer 还需在其 Console 对齐派发时的采购规则。
 
 隔离回归与行为边界见 [请求恢复说明](docs/request-recovery-20261203.md)。真实供应商的可用性须单独核验，离线测试通过不表示该免费供应商一定响应。
 

@@ -1,14 +1,53 @@
 import test from 'node:test';
 import { createServer } from 'node:http';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, stat, mkdir, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, mkdir, writeFile, copyFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { buyerConfig, createRuntimeManager, isManagedRuntimeInstalled, normalizeRuntimePolicy, runtimePaths } from '../lib/runtime.mjs';
 
 const fixture = fileURLToPath(new URL('./fixtures/runtime-cli.mjs', import.meta.url));
-const manager = (settings = {}) => createRuntimeManager({ prepareRuntime: async (options) => ({ nodePath: process.execPath, cliPath: fixture, runtimeDir: runtimePaths(options).runtimeDir }), ...settings });
+const fixtureBuyer = `
+import { spawn } from 'node:child_process';
+import { writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+export class GatewayBuyer {
+  constructor(options) { this.options = options; }
+  start() {
+    this.releaseFile = join(this.options.dataDir, 'release-fixture-buyer-' + process.pid);
+    this.child = spawn(process.execPath, ['-e', [
+      "const { existsSync } = require('node:fs');",
+      "const timer = setInterval(() => { if (existsSync(process.argv[1])) process.exit(Number(process.argv[2])); }, 20);",
+      "setTimeout(() => { clearInterval(timer); }, 12000);"
+    ].join(' '), this.releaseFile, String(this.options.abnormalBuyerExit ? 19 : 0)], { stdio: 'ignore', detached: true });
+    this._child = this.child;
+    this.done = new Promise((resolve) => this.child.once('exit', () => { this._child = null; resolve(); }));
+    this.child.unref();
+    void this.options.save({ fixtureBuyerPid: this.child.pid, releaseFile: this.releaseFile });
+  }
+  async stop() {
+    if (this.options.stopFails) throw new Error('fixture: interrupted Buyer shutdown');
+    if (this.child) {
+      this.child.ref();
+      await writeFile(this.releaseFile, '');
+      await this.done;
+    }
+  }
+}
+`;
+const manager = (settings = {}) => createRuntimeManager({ prepareRuntime: async (options) => {
+  const { runtimeDir } = runtimePaths(options);
+  const cliPath = join(runtimeDir, 'dist', 'cli', 'index.mjs');
+  const gatewayDir = join(runtimeDir, 'dist', 'gateway');
+  await mkdir(join(runtimeDir, 'dist', 'cli'), { recursive: true });
+  await mkdir(gatewayDir, { recursive: true });
+  await copyFile(fixture, cliPath);
+  await writeFile(join(runtimeDir, 'package.json'), '{"type":"module"}');
+  await writeFile(join(gatewayDir, 'buyer-process.js'), fixtureBuyer);
+  return { nodePath: process.execPath, cliPath, runtimeDir };
+}, ...settings });
 async function context(t, settings = {}) {
   const root = await mkdtemp(join(tmpdir(), 'magpie-antseed-runtime-'));
   const runtime = manager(settings);
@@ -75,7 +114,9 @@ test('concurrent setup spawns once, persists secrets privately, and reuses the s
   assert.equal((await runtime.runtimeStatus(options)).running, true);
   assert.equal((await runtime.managementRequest('/status', {}, options)).status, 200);
   await runtime.stopManagedGateway('testing', options);
-  assert.equal((await runtime.runtimeStatus(options)).running, false);
+  assert.equal((await runtime.runtimeStatus(options)).phase, 'stopped');
+  const receipt = JSON.parse(await readFile(receiptPath(paths, state), 'utf8'));
+  assert.deepEqual(receipt, { version: 1, generation: state.generation, gatewayPid: state.childPid, buyerPid: (await fixtureState()).fixtureBuyerPid, phase: 'stopped' });
   const after = await runtime.ensureManagedGateway(options);
   assert.equal(after.apiKey, connections[0].apiKey);
   assert.equal((await fixtureState()).starts, 2);
@@ -200,13 +241,16 @@ async function occupiedPort(t, requested = 0, handler = (_req, res) => res.end('
   return { port, close };
 }
 
-async function staleDescriptor(paths, gatewayPort, buyerPort) {
+async function staleDescriptor(paths, gatewayPort, buyerPort, { receipt = true, legacy = false } = {}) {
   await mkdir(paths.profileDir, { recursive: true });
-  const state = { version: 1, phase: 'ready', ownerPid: 2147483647, childPid: 2147483646,
+  const state = { version: legacy ? 1 : 2, phase: 'ready', ownerPid: 2147483647, childPid: 2147483646,
     controlPort: gatewayPort, gatewayPort, buyerPort, token: 'e'.repeat(64), generation: 'f'.repeat(32) };
   await writeFile(paths.statePath, JSON.stringify(state));
+  if (receipt) await writeFile(receiptPath(paths, state), JSON.stringify({ version: 1, generation: state.generation, gatewayPid: state.childPid, buyerPid: 2147483645, phase: 'stopped' }));
   return state;
 }
+const receiptPath = (paths, state) => join(paths.profileDir, `runtime-buyer-${state.generation}.json`);
+
 
 test('stale occupied ports are retried until both release, preserving the existing wallet and key', async (t) => {
   const { runtime, options, paths } = await context(t);
@@ -328,4 +372,86 @@ test('an authenticated controller reappearing during recovery prevents a second 
   } }), { code: 'antseed_runtime_stopping' });
   assert.deepEqual(JSON.parse(await readFile(paths.statePath, 'utf8')), oldState);
   await assert.rejects(stat(paths.credentialsPath), { code: 'ENOENT' });
+});
+
+async function availablePorts(t) {
+  const gateway = await occupiedPort(t);
+  const buyer = await occupiedPort(t);
+  await Promise.all([gateway.close(), buyer.close()]);
+  return [gateway.port, buyer.port];
+}
+
+test('legacy descriptor without Buyer exit proof remains fenced even when ports are free', async (t) => {
+  const { runtime, options, paths } = await context(t);
+  const [gatewayPort, buyerPort] = await availablePorts(t);
+  const legacy = await staleDescriptor(paths, gatewayPort, buyerPort, { receipt: false, legacy: true });
+  await assert.rejects(runtime.ensureManagedGateway(options), { code: 'antseed_runtime_recovery_required', retryable: false });
+  assert.deepEqual(JSON.parse(await readFile(paths.statePath, 'utf8')), legacy);
+  assert.equal((await runtime.runtimeStatus(options)).phase, 'recovery-required');
+  await assert.rejects(stat(paths.credentialsPath), { code: 'ENOENT' });
+});
+
+test('a stale receipt from another PID or generation cannot unlock an old profile', async (t) => {
+  const { runtime, options, paths } = await context(t);
+  const [gatewayPort, buyerPort] = await availablePorts(t);
+  const prior = await staleDescriptor(paths, gatewayPort, buyerPort, { receipt: false });
+  for (const wrong of [{ gatewayPid: prior.childPid - 1 }, { generation: '9'.repeat(32) }]) {
+    await writeFile(receiptPath(paths, prior), JSON.stringify({ version: 1, phase: 'stopped', gatewayPid: prior.childPid, buyerPid: 2147483645, generation: prior.generation, ...wrong }));
+    await assert.rejects(runtime.ensureManagedGateway(options), { code: 'antseed_runtime_recovery_required' });
+  }
+  assert.deepEqual(JSON.parse(await readFile(paths.statePath, 'utf8')), prior);
+});
+
+test('a zero-exit gateway with failed Buyer shutdown cannot restart an unbound Buyer wallet', async (t) => {
+  const { runtime, options, paths } = await context(t);
+  const wallet = join(paths.dataDir, 'fixture.json');
+  let release;
+  await mkdir(paths.dataDir, { recursive: true });
+  await writeFile(wallet, JSON.stringify({ creates: 0, starts: 0, keys: [], stopFails: true }));
+  t.after(() => release && writeFile(release, '').catch(() => {}));
+  const conn = await runtime.ensureManagedGateway(options);
+  const old = JSON.parse(await readFile(paths.statePath, 'utf8'));
+  const stored = JSON.parse(await readFile(wallet, 'utf8'));
+  const buyer = stored.fixtureBuyerPid;
+  release = stored.releaseFile;
+  assert.ok(Number.isSafeInteger(buyer));
+  assert.doesNotThrow(() => process.kill(buyer, 0));
+  const observer = manager();
+  assert.deepEqual(await observer.stopManagedGateway('testing', { ...options, wait: false }), { profile: 'testing', stopped: false, stopping: true });
+  for (let i = 0; i < 50 && (await runtime.runtimeStatus(options)).phase !== 'recovery-required'; i++) await sleep(20);
+  assert.equal((await runtime.runtimeStatus(options)).phase, 'recovery-required');
+  assert.equal(JSON.parse(await readFile(receiptPath(paths, old), 'utf8')).phase, 'owned');
+  assert.doesNotThrow(() => process.kill(buyer, 0));
+  assert.deepEqual(JSON.parse(await readFile(paths.statePath, 'utf8')), old);
+  const buyerPort = await occupiedPort(t, conn.buyerPort);
+  await buyerPort.close();
+  await assert.rejects(runtime.ensureManagedGateway(options), { code: 'antseed_runtime_recovery_required' });
+  assert.equal(JSON.parse(await readFile(wallet, 'utf8')).starts, 1);
+  await writeFile(release, '');
+});
+
+test('an attach-only Gateway never becomes a managed ready route', async (t) => {
+  const { runtime, options, paths } = await context(t);
+  await mkdir(paths.dataDir, { recursive: true });
+  await writeFile(join(paths.dataDir, 'fixture.json'), JSON.stringify({ creates: 0, starts: 0, keys: [], attachForeignBuyer: true }));
+  await assert.rejects(runtime.ensureManagedGateway({ ...options, startupTimeoutMs: 600 }), { code: 'antseed_runtime_stopping' });
+  assert.equal((await runtime.runtimeStatus(options)).running, false);
+  for (let i = 0; i < 50 && (await runtime.runtimeStatus(options)).phase !== 'recovery-required'; i++) await sleep(20);
+  const state = JSON.parse(await readFile(paths.statePath, 'utf8'));
+  await assert.rejects(stat(receiptPath(paths, state)), { code: 'ENOENT' });
+  assert.equal((await runtime.runtimeStatus(options)).phase, 'recovery-required');
+});
+
+test('a confirmed nonzero Buyer exit does not authorize an automatic wallet restart', async (t) => {
+  const { runtime, options, paths } = await context(t);
+  await mkdir(paths.dataDir, { recursive: true });
+  const wallet = join(paths.dataDir, 'fixture.json');
+  await writeFile(wallet, JSON.stringify({ creates: 0, starts: 0, keys: [], abnormalBuyerExit: true }));
+  await runtime.ensureManagedGateway(options);
+  const before = JSON.parse(await readFile(paths.statePath, 'utf8'));
+  await assert.rejects(runtime.stopManagedGateway('testing', options), { code: 'antseed_runtime_recovery_required' });
+  assert.equal((await runtime.runtimeStatus(options)).phase, 'recovery-required');
+  assert.deepEqual(JSON.parse(await readFile(paths.statePath, 'utf8')), before);
+  await assert.rejects(runtime.ensureManagedGateway(options), { code: 'antseed_runtime_recovery_required' });
+  assert.equal(JSON.parse(await readFile(wallet, 'utf8')).starts, 1);
 });

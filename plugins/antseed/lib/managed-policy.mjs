@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { strictFreeTextService } from './catalog.mjs';
 
 const CAP_KEYS = ['maxInputUsdPerMillion', 'maxOutputUsdPerMillion', 'maxCachedInputUsdPerMillion'];
 const stable = value => {
@@ -11,15 +12,25 @@ const fail = message => Object.assign(new Error(message), { status:503, code:'an
 /** Bind model-specific caps to a server-enforced preset, using the same API key
  * and ledger. No prompt, request defaults, wallet or payment is added. */
 export async function prepareManagedRoute(connection, route, options, runtimeOptions, runtime, signal) {
-  if (connection.mode !== 'managed') return route.id;
+  const strictFree = route.strictFree === true;
+  if (connection.mode !== 'managed') {
+    if (strictFree) throw fail('仅免费模型需要托管 Gateway 执行零价格限制，已停止请求。');
+    return route.id;
+  }
+  const zeroPrice = strictFree || route.policy?.freeOnly === true;
   const ids = [route.modelId, route.id, ...route.offers.map(offer => offer.serviceId)];
-  if (!ids.some(id => Object.hasOwn(options.rules ?? {}, id))) return route.id;
+  if (!zeroPrice && !ids.some(id => Object.hasOwn(options.rules ?? {}, id))) return route.id;
   signal?.throwIfAborted();
+  // A peer-prefixed model can be interpreted as a paid ranking service if
+  // the seller changes its catalog. Use only the literal text service here;
+  // connection.mjs sets the trusted hard peer header and the policy narrows it.
+  const model = zeroPrice ? strictFreeTextService(route) : route.id;
+  if (!model) throw fail('仅免费模型无法确认报价或文本服务身份，已停止请求。');
   const policy = route.policy;
   if (!policy) throw fail('此模型的采购规则尚未解析，已停止请求。');
   const routingPolicy = { allowedPeerIds:[route.peerId] };
   for (const key of CAP_KEYS) {
-    const cap = policy.freeOnly ? 0 : policy[key];
+    const cap = zeroPrice ? 0 : policy[key];
     if (cap != null) {
       if (!Number.isFinite(cap) || cap < 0) throw fail('此模型的采购限价无效，已停止请求。');
       routingPolicy[key] = cap;
@@ -29,10 +40,10 @@ export async function prepareManagedRoute(connection, route, options, runtimeOpt
     routingPolicy.maxCachedInputUsdPerMillion = routingPolicy.maxInputUsdPerMillion;
   }
   if (!CAP_KEYS.some(key => routingPolicy[key] != null)) return route.id;
-  if (typeof runtime?.managementRequest !== 'function' || !connection.workspaceId || route.id.length > 200) {
+  if (typeof runtime?.managementRequest !== 'function' || !connection.workspaceId || model.length > 200) {
     throw fail('无法把此模型的采购限价写入托管 Gateway，已停止请求。');
   }
-  const expected = { workspaceId:connection.workspaceId, model:route.id, routingPolicy, systemPrompt:null, params:{} };
+  const expected = { workspaceId:connection.workspaceId, model, routingPolicy, systemPrompt:null, params:{} };
   const hash = createHash('sha256').update(stable(expected)).digest('hex').slice(0,32);
   const slug = `magpie-${hash}`;
   const path = `/presets?workspace=${encodeURIComponent(connection.workspaceId)}`;

@@ -13,10 +13,18 @@
   <header class="masthead"><div class="brand"><img src="icon.svg" width="44" height="44" alt=""><div><div class="eyebrow">MAGPIE PROVIDER</div><h1>Antseed</h1></div></div><span class="badge">USDC · Base</span></header>
   <section class="intro"><h2 data-i18n="title">按你的价格，调用网络中的模型</h2><p data-i18n="intro">先在「供应商 → Antseed」连接网关。模型列表自动更新；余额与用量显示在供应商卡片中。</p></section>
   <div class="guide"><div class="guide-number">01</div><div><strong data-i18n="walletTitle">钱包与充值</strong><p data-i18n="walletBody">从 Antseed 登录选项打开「钱包 / 充值控制台」。在官方控制台使用银行卡或 Base USDC 充值，也可以查看账单、管理预算与多个钱包。</p></div></div>
+  <details class="card diagnostics" id="runtime-diagnostics">
+    <summary data-i18n="diagnosticsTitle">模型无响应？先检查本机运行状态</summary>
+    <div class="diagnostic-content">
+      <p data-i18n="diagnosticsBody">在运行 Magpie 的电脑或容器里打开终端，按实际配置名运行下方只读检查。源码安装可用 node bin/antseed-plugin.mjs 代替命令名。</p>
+      <pre><code>magpie-antseed diagnose --profile default --json</code></pre>
+      <p data-i18n="diagnosticsScope">检查不会启动进程、调用模型或产生费用。网关可达不代表已发现卖家。若有端口占用，先核实归属，不要结束不明进程或删除钱包。</p>
+    </div>
+  </details>
   <form id="settings" novalidate>
     <section class="card"><div class="section-head"><h3 data-i18n="routing">模型与路由</h3><span class="small" data-i18n="routingSub">每次请求前核对报价</span></div>
-      <label class="toggle"><span><strong data-i18n="preferFree">免费优先</strong><small data-i18n="preferFreeHelp">优先选择合格的零价供应商，其次比较收费报价。</small></span><input type="checkbox" id="preferFree" role="switch"></label>
-      <label class="toggle"><span><strong data-i18n="freeOnly">仅使用免费模型</strong><small data-i18n="freeOnlyHelp">输入、输出和缓存读取均须为零价。免费额度可能有供应商使用条件。</small></span><input type="checkbox" id="freeOnly" role="switch"></label>
+      <label class="toggle"><span><strong data-i18n="preferFree">免费优先</strong><small data-i18n="preferFreeHelp">优先选择合格的零价供应商，但仍可能选择付费报价。</small></span><input type="checkbox" id="preferFree" role="switch"></label>
+      <label class="toggle"><span><strong data-i18n="freeOnly">仅使用免费模型</strong><small data-i18n="freeOnlyHelp">输入、输出和缓存读取均须为零价。托管模式也可选择标有「仅免费」的模型入口，不回退到付费线路。</small></span><input type="checkbox" id="freeOnly" role="switch"></label>
       <label class="toggle"><span><strong data-i18n="auto">显示自动选择入口</strong><small data-i18n="autoHelp">调用前选择符合条件的供应商；失败后的下一次请求会避开冷却中的节点。</small></span><input type="checkbox" id="includeAutoRoutes" role="switch"></label>
       <label class="toggle"><span><strong data-i18n="pinned">显示指定供应商入口</strong><small data-i18n="pinnedHelp">模型 ID 带有供应商标识，适合固定线路和对比价格。</small></span><input type="checkbox" id="includePinnedRoutes" role="switch"></label>
     </section>

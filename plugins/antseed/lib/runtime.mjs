@@ -175,6 +175,23 @@ export function buyerConfig(policy, buyerPort) {
   };
 }
 
+// The Antseed router applies explicit service/provider caps before defaults.
+// Refuse an incompatible legacy override, rather than destroying the user's
+// original paid settings or allowing them to override managed freeOnly.
+function assertFreeBuyerOverrides(config) {
+  const providers = config?.buyer?.maxPricing?.providers;
+  if (providers == null) return;
+  const mapping = (value) => value && typeof value === 'object' && !Array.isArray(value);
+  const zeroPrice = (price) => mapping(price) && price.inputUsdPerMillion === 0 && price.outputUsdPerMillion === 0
+    && (price.cachedInputUsdPerMillion === undefined || price.cachedInputUsdPerMillion === 0);
+  if (mapping(providers) && Object.values(providers).every((provider) => mapping(provider)
+    && (provider.defaults === undefined || zeroPrice(provider.defaults))
+    && (provider.services === undefined || mapping(provider.services) && Object.values(provider.services).every(zeroPrice)))) return;
+  throw new RuntimeLifecycleError('antseed_runtime_free_policy_conflict',
+    'Antseed 仅免费模式检测到非零或无效的 Buyer 供应商/模型限价。请在该配置中检查 Buyer 的 maxPricing.providers；配置原值保留，本次没有派发模型。',
+    { retryable: false });
+}
+
 function gatewayPolicy(policy) {
   const p = normalizeRuntimePolicy(policy);
   return {
@@ -335,6 +352,30 @@ function validDescriptor(value) {
     && typeof value.generation === 'string' && /^[0-9a-f]{32}$/.test(value.generation);
 }
 
+const lifecyclePath = (paths, generation) => join(paths.profileDir, `runtime-buyer-${generation}.json`);
+const lifecyclePreload = new URL('./managed-gateway-lifecycle.mjs', import.meta.url).href;
+const recoveryRequired = () => new RuntimeLifecycleError(
+  'antseed_runtime_recovery_required',
+  'The previous Antseed Buyer exit could not be verified. Check this profile with Antseed diagnostics and its original process manager. Do not restart, remove the wallet or kill an unknown process.',
+  { retryable: false },
+);
+
+async function buyerLifecycle(paths, state) {
+  if (!validDescriptor(state) || state.version !== 2 || !Number.isSafeInteger(state.childPid) || state.childPid <= 0) return null;
+  const record = await privateJSON(lifecyclePath(paths, state.generation)).catch(() => null);
+  if (record?.version !== 1 || record.generation !== state.generation || record.gatewayPid !== state.childPid
+    || !Number.isSafeInteger(record.buyerPid) || record.buyerPid <= 0) return null;
+  return record;
+}
+
+async function buyerOwned(paths, state) {
+  const record = await buyerLifecycle(paths, state);
+  return record?.phase === 'owned' && alive(record.buyerPid);
+}
+async function buyerStopped(paths, state) {
+  return (await buyerLifecycle(paths, state))?.phase === 'stopped';
+}
+
 async function controllerCall(state, method, path, signal) {
   if (!validDescriptor(state)) return null;
   try {
@@ -449,19 +490,28 @@ export function createRuntimeManager({ prepareRuntime = prepareManagedRuntime, r
     const previous = await privateJSON(paths.settingsPath, {});
     const policy = normalizeRuntimePolicy(options.policy ?? previous.policy ?? DEFAULT_POLICY);
     const policyHash = digest(JSON.stringify(policy));
+    const freeConfig = policy.freeOnly ? await privateJSON(paths.configPath, {}) : null;
+    if (freeConfig) assertFreeBuyerOverrides(freeConfig);
     let state = await privateJSON(paths.statePath);
     const current = await controllerCall(state, 'GET', '/status', options.signal);
+    options.signal?.throwIfAborted();
+    if (current?.running && state.version !== 2) throw recoveryRequired();
+    if (current?.running && !await buyerOwned(paths, state)) {
+      throw new RuntimeLifecycleError('antseed_runtime_stopping', 'The Antseed Buyer is not ready yet. Retry when its private process is running; no model request was sent.');
+    }
     if (current?.running && state.policyHash === policyHash
       && (options.gatewayPort === undefined || options.gatewayPort === state.gatewayPort)
       && (options.buyerPort === undefined || options.buyerPort === state.buyerPort)) return connection(paths, state, validateCredentials(await privateJSON(paths.credentialsPath)));
     if (current?.running) {
-      await stopManagedGateway(paths.profile, { ...options, wait: true });
-      state = null;
+      const stopped = await stopManagedGateway(paths.profile, { ...options, wait: true });
+      if (!stopped.stopped) throw recoveryRequired();
+      state = await privateJSON(paths.statePath);
     }
     else if (current) {
       throw new RuntimeLifecycleError('antseed_runtime_stopping', 'The previous Antseed process is still starting or stopping. Retry after it finishes; no model request was sent and its wallet was not opened again.');
     }
-    if (validDescriptor(state) && !current) {
+    if (state && !validDescriptor(state)) throw recoveryRequired();
+    if (validDescriptor(state)) {
       // A buyer is a separate process in the pinned CLI. Dead recorded PIDs do not
       // prove it released the wallet; never choose new ports to bypass this fence.
       const deadline = Date.now() + recoveryTimeoutMs;
@@ -479,7 +529,8 @@ export function createRuntimeManager({ prepareRuntime = prepareManagedRuntime, r
         if (recoveredController) {
           throw new RuntimeLifecycleError('antseed_runtime_stopping', 'The previous Antseed controller is responding again. Retry to reconnect safely; no model request was sent and its wallet was not opened again.');
         }
-        if (alive(state.ownerPid) || alive(state.childPid)) {
+        const previousBuyerStopped = await buyerStopped(paths, state);
+        if (alive(state.childPid) || (!previousBuyerStopped && alive(state.ownerPid) && state.ownerPid !== process.pid)) {
           throw new RuntimeLifecycleError('antseed_runtime_owner_alive', 'The previous Antseed owner or gateway is still alive. Wait for its parent/stdin shutdown to finish; no model request was sent and no process was killed.');
         }
         if (state.phase === 'starting' && !Number.isSafeInteger(state.childPid)) {
@@ -491,7 +542,10 @@ export function createRuntimeManager({ prepareRuntime = prepareManagedRuntime, r
         for (const [name, port] of [['gateway', state.gatewayPort], ['buyer', state.buyerPort]]) {
           try { await freePort(port); } catch { busy.push(`${name} port ${port}`); }
         }
-        if (!busy.length) break;
+        if (!busy.length) {
+          if (!previousBuyerStopped) throw recoveryRequired();
+          break;
+        }
         if (Date.now() >= deadline) {
           throw new RuntimeLifecycleError('antseed_runtime_ports_busy', `Antseed recovery is blocked by occupied ${busy.join(' and ')} after waiting for shutdown. An old buyer or another application may own the port. No model request was sent, no process was killed, and the wallet state was retained.`);
         }
@@ -512,7 +566,7 @@ export function createRuntimeManager({ prepareRuntime = prepareManagedRuntime, r
       try { buyerPort = await freePort(previous.buyerPort); } catch { buyerPort = await freePort(); }
     }
     if (gatewayPort === buyerPort) throw new Error('The Antseed gateway and buyer ports must be different.');
-    const existingConfig = await privateJSON(paths.configPath, {});
+    const existingConfig = freeConfig ?? await privateJSON(paths.configPath, {});
     const managedConfig = buyerConfig(policy, buyerPort);
     await atomicJSON(paths.configPath, {
       ...existingConfig,
@@ -548,12 +602,19 @@ export function createRuntimeManager({ prepareRuntime = prepareManagedRuntime, r
     const token = randomBytes(32).toString('hex');
     // Persist the ports before spawning: a parent crash during startup must not allow
     // another buyer to start against the same wallet while this one is still exiting.
-    state = { version: 1, generation, token, ownerPid: process.pid, controlPort: gatewayPort, gatewayPort, buyerPort, policyHash, phase: 'starting', startedAt: new Date().toISOString() };
+    const previousGeneration = state?.generation;
+    state = { version: 2, generation, token, ownerPid: process.pid, controlPort: gatewayPort, gatewayPort, buyerPort, policyHash, phase: 'starting', startedAt: new Date().toISOString() };
     await atomicJSON(paths.statePath, state);
-    const child = spawn(runtime.nodePath, [runtime.cliPath, '--data-dir', paths.dataDir, '--config', paths.configPath,
+    if (previousGeneration) await rm(lifecyclePath(paths, previousGeneration), { force: true }).catch(() => {});
+    const child = spawn(runtime.nodePath, ['--import', lifecyclePreload, runtime.cliPath, '--data-dir', paths.dataDir, '--config', paths.configPath,
       'gateway', 'start', '--host', '127.0.0.1', '--port', String(gatewayPort), '--buyer-port', String(buyerPort)], {
       cwd: paths.profileDir, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
-      env: cleanEnv(paths, runtime, { ANTSEED_GATEWAY_STOP_ON_STDIN_CLOSE: '1', ANTSEED_GATEWAY_PARENT_PID: String(process.pid) }),
+      env: cleanEnv(paths, runtime, {
+        ANTSEED_GATEWAY_STOP_ON_STDIN_CLOSE: '1',
+        ANTSEED_GATEWAY_PARENT_PID: String(process.pid),
+        MAGPIE_ANTSEED_LIFECYCLE_PATH: lifecyclePath(paths, generation),
+        MAGPIE_ANTSEED_LIFECYCLE_GENERATION: generation,
+      }),
     });
     // Do not persist raw Antseed output: it includes wallet addresses and operational state.
     let failure = null;
@@ -565,8 +626,6 @@ export function createRuntimeManager({ prepareRuntime = prepareManagedRuntime, r
       if (!ready) diagnostic = safeDiagnostic(diagnostic + chunk.toString());
     });
     let stopping = false;
-    let stopped;
-    const exited = new Promise((res) => child.once('close', res));
     const control = createServer((request, response) => {
       const got = Buffer.from(request.headers.authorization ?? '');
       const want = Buffer.from(`Bearer ${token}`);
@@ -576,50 +635,42 @@ export function createRuntimeManager({ prepareRuntime = prepareManagedRuntime, r
       response.setHeader('content-type', 'application/json');
       response.setHeader('cache-control', 'no-store');
       if (request.method === 'GET' && request.url === '/status') {
-        response.end(JSON.stringify({ generation, running: ready && !stopping && child.exitCode === null && child.signalCode === null, starting: !ready && !stopping }));
+        response.end(JSON.stringify({ generation, running: ready && !stopping && child.exitCode === null && child.signalCode === null, starting: !ready && !stopping, stopping }));
       } else if (request.method === 'POST' && request.url === '/stop') {
         response.end(JSON.stringify({ generation, stopping: true }));
-        void stop().catch(() => {});
+        stop();
       } else { response.writeHead(404).end(); }
       request.resume();
     });
     const stop = () => {
-      if (stopped) return stopped;
-      stopping = true;
-      stopped = (async () => {
+      if (!stopping) {
+        stopping = true;
+        // Let the official gateway drain. On Windows a signal can terminate
+        // it abruptly, leaving its separate Buyer and wallet active.
         child.stdin.end();
-        // Official gateway drains requests and stops its buyer. Never kill a stored PID.
-        const timer = setTimeout(() => {
-          if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
-        }, 180_000);
-        timer.unref();
-        try { await exited; } finally { clearTimeout(timer); }
-        await cleanup();
-        if (owned.get(paths.profileDir)?.child === child) owned.delete(paths.profileDir);
-      })();
-      return stopped;
+      }
     };
-    let cleanupPromise;
-    const cleanup = () => cleanupPromise ??= (async () => {
-      owned.delete(paths.profileDir);
-      if (control.listening) { control.closeIdleConnections?.(); await new Promise((res) => control.close(res)); }
-      const saved = await privateJSON(paths.statePath).catch(() => null);
-      if (saved?.generation === generation) await rm(paths.statePath, { force: true });
-    })();
+    const cleanup = () => {
+      if (owned.get(paths.profileDir)?.child === child) owned.delete(paths.profileDir);
+      if (control.listening) { control.closeIdleConnections?.(); control.close(); }
+      // Keep the generation descriptor until the next verified startup.
+      // Gateway close alone is not proof that the detached Buyer exited.
+    };
     try {
       state.childPid = child.pid;
       await atomicJSON(paths.statePath, state);
       await new Promise((res, rej) => { control.once('error', rej); control.listen(0, '127.0.0.1', res); });
       state.controlPort = control.address().port;
       await atomicJSON(paths.statePath, state);
-      owned.set(paths.profileDir, { stop, child, runtime, paths });
+      owned.set(paths.profileDir, { stop, child, runtime, paths, generation });
     } catch (error) {
-      await stop();
+      stop();
+      cleanup();
       throw error;
     }
     // Resources are now fully registered. If the child exited earlier, the
     // startup check below still calls stop() and cleans this completed setup.
-    child.once('close', () => { void cleanup().catch(() => {}); });
+    child.once('close', cleanup);
     try {
       const deadline = Date.now() + (options.startupTimeoutMs ?? 180_000);
       options.onProgress?.('Starting the private Antseed gateway and discovering providers…');
@@ -628,49 +679,80 @@ export function createRuntimeManager({ prepareRuntime = prepareManagedRuntime, r
         if (failure || child.exitCode !== null || child.signalCode !== null) throw new Error(`Antseed gateway exited before becoming ready. Check native dependencies, available ports and P2P network access.\n${diagnostic}`);
         try {
           const result = await fetch(`http://127.0.0.1:${gatewayPort}/healthz`, { signal: AbortSignal.timeout(1500), redirect: 'error' });
-          if (result.ok) { ready = true; break; }
+          if (result.ok && await buyerOwned(paths, state)) { ready = true; break; }
         } catch { /* process is still starting */ }
         await delay(300, options.signal);
       }
-      if (!ready) throw new Error('Antseed gateway startup timed out. Check outbound P2P/UDP and Base RPC connectivity.');
+      if (!ready) throw new RuntimeLifecycleError('antseed_runtime_stopping', 'Antseed startup did not confirm ownership of its private Buyer. Check the profile and port assignment with Antseed diagnostics. No model request was sent.');
       diagnostic = '';
       state.phase = 'ready';
       await atomicJSON(paths.statePath, state);
       options.signal?.throwIfAborted();
       return connection(paths, state, credentials);
     } catch (error) {
-      await stop();
+      stop();
       throw error;
     }
   }
 
   async function stopManagedGateway(profile = 'default', options = {}) {
     const paths = runtimePaths({ ...options, profile });
-    const ownedRuntime = owned.get(paths.profileDir);
-    if (ownedRuntime) { await ownedRuntime.stop(); return { profile, stopped: true }; }
     const state = await privateJSON(paths.statePath);
-    const answer = await controllerCall(state, 'POST', '/stop', options.signal);
-    if (!answer) return { profile, stopped: false, running: false };
-    if (options.wait !== false) {
-      const deadline = Date.now() + 185_000;
-      while (await exists(paths.statePath)) {
-        if (Date.now() >= deadline) throw new Error('Antseed is still draining requests; its wallet state was retained.');
-        await delay(200, options.signal);
-      }
+    if (!state) return { profile, stopped: false, running: false };
+    if (!validDescriptor(state) || state.version !== 2) return { profile, stopped: false, phase: 'recovery-required' };
+    const own = owned.get(paths.profileDir);
+    const ownsThisGeneration = own?.child.pid === state.childPid && own?.generation === state.generation;
+    if (ownsThisGeneration) own.stop();
+    const answer = ownsThisGeneration ? { stopping: true } : await controllerCall(state, 'POST', '/stop', options.signal);
+    options.signal?.throwIfAborted();
+    if (!answer?.stopping) {
+      const stopped = !alive(state.childPid) && await buyerStopped(paths, state);
+      return { profile, stopped, running: false };
     }
-    return { profile, stopped: true };
+    if (options.wait === false) return { profile, stopped: false, stopping: true };
+    const deadline = Date.now() + 185_000;
+    for (;;) {
+      options.signal?.throwIfAborted();
+      const latest = await privateJSON(paths.statePath);
+      if (latest?.generation !== state.generation) {
+        return { profile, stopped: false, running: false };
+      }
+      if (!alive(state.childPid)) {
+        if (await buyerStopped(paths, state)) return { profile, stopped: true };
+        throw recoveryRequired();
+      }
+      if (Date.now() >= deadline) throw new RuntimeLifecycleError('antseed_runtime_stopping', 'Antseed is still draining requests. Its wallet state was retained and no process was killed.');
+      await delay(200, options.signal);
+    }
   }
 
   async function runtimeStatus(options = {}) {
     const paths = runtimePaths(options);
-    const state = await privateJSON(paths.statePath);
+    const state = await privateJSON(paths.statePath).catch(() => ({ invalid: true }));
     const result = await controllerCall(state, 'GET', '/status', options.signal);
+    options.signal?.throwIfAborted();
     const settings = await privateJSON(paths.settingsPath, {});
+    const initialized = await exists(paths.credentialsPath);
+    const valid = validDescriptor(state);
+    let phase = initialized ? 'stopped' : 'uninitialized';
+    const running = Boolean(result?.running) && await buyerOwned(paths, state);
+    if (running) phase = 'ready';
+    else if (result?.running) phase = state.version === 2 ? 'starting' : 'recovery-required';
+    else if (result?.stopping) phase = 'stopping';
+    else if (result?.starting) phase = 'starting';
+    else if (state) {
+      if (!valid) phase = 'unknown';
+      else if (alive(state.childPid)) phase = 'owner-alive';
+      else if (await buyerStopped(paths, state)) phase = 'stopped';
+      else if (alive(state.ownerPid) && state.ownerPid !== process.pid) phase = 'owner-alive';
+      else phase = 'recovery-required';
+    }
     return {
       profile: paths.profile, installed: await exists(join(paths.runtimeDir, 'node_modules', '@antseed', 'cli', 'package.json')),
-      initialized: await exists(paths.credentialsPath), configured: await exists(paths.credentialsPath), running: Boolean(result?.running),
+      initialized, configured: initialized, running, phase,
       cliVersion: ANTSEED_CLI_VERSION, dataDir: paths.dataDir,
-      ...(result?.running ? { baseURL: `http://127.0.0.1:${state.gatewayPort}/v1`, consoleURL: `http://localhost:${state.gatewayPort}/console`, startedAt: state.startedAt } : {}),
+      ...(valid ? { gatewayPort: state.gatewayPort, buyerPort: state.buyerPort } : {}),
+      ...(running ? { baseURL: `http://127.0.0.1:${state.gatewayPort}/v1`, consoleURL: `http://localhost:${state.gatewayPort}/console`, startedAt: state.startedAt } : {}),
       policy: settings.policy ?? DEFAULT_POLICY,
     };
   }

@@ -93,3 +93,31 @@ test('non-text services and malformed offers are not callable text models', () =
   assert.equal(c.routes.size, 0);
   assert.throws(() => buildCatalog(null, base), /data array/);
 });
+
+test('strict free aliases are managed-only, never select paid, ambiguous, or non-text service targets', () => {
+  const options = normalizeOptions({});
+  const C = 'c'.repeat(40), D = 'd'.repeat(40), E = 'e'.repeat(40), F = 'f'.repeat(40);
+  const market = [entry([
+    offer(A, 0), offer(B, 1, { freeTier: { maxRequestsPerAddress: 10 } }),
+    offer(C, 0, { serviceId: `${A}@router` }),
+    offer(D, 0, { serviceId: 'antseed' }),
+    offer(E, 0, { unitBillingModels: { 'openai-images': { components: [{ priceUsd: 0 }] } } }),
+    offer(F, 0, { protocol: 'router', protocols: ['router'] }),
+  ])];
+  const id = '@free:model';
+  const strictCatalog = buildCatalog(market, base, options, { managedGateway: true });
+  assert.equal(strictCatalog.models[id].name, 'Model · 仅免费');
+  assert.deepEqual(strictCatalog.models[id].cost, { input: 0, output: 0, cache: { read: 0, write: 0 } });
+  assert.equal(strictCatalog.models[id].api.npm, '@ai-sdk/anthropic');
+  assert.deepEqual(strictCatalog.routes.get(id).candidates.map((c) => c.peerId), [A]);
+  const chosen = selectRoute(strictCatalog, id, options, new Map(), 0, 'anthropic-messages');
+  assert.equal(chosen.id, `${A}@model-native`);
+  assert.equal(chosen.strictFree, true);
+  assert.throws(() => selectRoute(strictCatalog, id, options, new Map(), 0, 'openai-chat-completions'), { code: 'antseed_free_protocol_unavailable' });
+  assert.throws(() => selectRoute(strictCatalog, id, options, new Map([[chosen.id, 10]]), 0, 'anthropic-messages'), { code: 'antseed_seller_cooldown' });
+  assert.equal(strictCatalog.routes.get('model').candidates.some((c) => c.peerId === B), true);
+  assert.equal(buildCatalog(market, base, options).routes.has(id), false);
+  assert.equal(buildCatalog(market, base, { ...options, managedGateway: true }).routes.has(id), false, 'plugin options cannot manufacture trust');
+  const stale = buildCatalog([entry([offer(A, 0), offer(A, 2)])], base, options, { managedGateway: true });
+  assert.equal(stale.routes.has(id), false, 'a peer with two different provider prices must not enter the zero-price alias');
+});

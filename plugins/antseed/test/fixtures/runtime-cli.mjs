@@ -2,6 +2,7 @@
 import { createServer } from 'node:http';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { GatewayBuyer } from '../gateway/buyer-process.js';
 const argv = process.argv.slice(2);
 const value = (name) => argv[argv.indexOf(name) + 1];
 const dataDir = value('--data-dir');
@@ -31,6 +32,8 @@ else if (commands[1] === 'start') {
   state.externalIdentityPresent = Boolean(process.env.ANTSEED_IDENTITY_HEX);
   state.pluginDir = process.env.MAGPIE_ANTSEED_PLUGIN_DIR;
   await save();
+  const buyer = new GatewayBuyer({ ...(state ?? {}), dataDir, save: async (patch) => { Object.assign(state, patch); await save(); } });
+  if (!state.attachForeignBuyer) buyer.start();
   const server = createServer((req, res) => {
     res.setHeader('content-type', 'application/json');
     if (req.url === '/healthz') res.end('{"ok":true}');
@@ -44,6 +47,9 @@ else if (commands[1] === 'start') {
   process.stdin.on('end', () => {
     clearTimeout(timer);
     if (server.listening) { server.closeAllConnections(); server.close(); }
+    // Like the upstream generic shutdown handler, the fixture can exit 0
+    // even when the Buyer shutdown callback fails.
+    void buyer.stop().catch(() => {}).then(() => process.exit(0));
   });
   process.stdin.resume();
 } else process.exit(2);
